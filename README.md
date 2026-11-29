@@ -4,7 +4,7 @@
 
 # Alexa アラーム管理 (alexa-alarm-skip)
 
-[English version is here (README_en.md)](README_en.md)
+[日本語](README.md) | [English](README_en.md)
 
 Amazon Echo に設定された繰り返しアラームの**「次回分だけ」**をワンタップでスキップ・復元できる個人向けツール（Windows デスクトップアプリ / Android アプリ / CLI）です。
 
@@ -18,7 +18,7 @@ Amazon Echo に設定された繰り返しアラームの**「次回分だけ」
 - **次回分ワンタップスキップ / 元に戻す**: 繰り返しの親設定を壊さず、次回分だけをスキップ状態へ切り替え・復元できます。
 - **クラウド差分スキップ検知**: Alexa クラウド側の状態を基準にスキップ済み・有効状態を同期します。
 - **Windows 独立デスクトップアプリ**: `.NET 10` WinForms + WebView2 による専用ウィンドウ（ダークモード・ウィンドウ位置記憶・単一インスタンス制御対応）。
-- **Android アプリ＆ホーム画面ウィジェット**: Capacitor + 内蔵 Node.js による Android アプリと、`1×1` / `2×1` サイズのホーム画面ウィジェットに対応。
+- **Android アプリ＆ホーム画面ウィジェット**: Capacitor + 内蔵 Node.js による Android アプリと、`1×1` / `2×1` サイズのホーム画面ウィジェットに対応。`AlarmManager`＋`goAsync()` 直接更新（`WorkManager` フォールバック併用）のハイブリッド方式により、アプリをタスキルした後も 15 分周期およびアラーム 5 分前のバックグラウンド自動更新を安定動作させます。
 
 ## Windows PC 版の導入方法
 

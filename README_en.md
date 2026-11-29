@@ -4,7 +4,7 @@
 
 # Alexa Alarm Skip (`alexa-alarm-skip`)
 
-[日本語版はこちら (README.md)](README.md)
+[日本語](README.md) | [English](README_en.md)
 
 A personal utility (Windows Desktop App / Android App / CLI) that lets you skip or restore **only the next occurrence** of recurring alarms configured on your Amazon Echo devices with a single tap.
 
@@ -18,7 +18,7 @@ A personal utility (Windows Desktop App / Android App / CLI) that lets you skip 
 - **One-Tap Next-Occurrence Skip / Restore**: Skip or restore only the next alarm occurrence without breaking the recurring rule.
 - **Cloud Differential Sync**: Synchronizes skipped and active states based on Alexa cloud state.
 - **Windows Standalone Desktop App**: `.NET 10` WinForms + WebView2 host window with dark mode, window position persistence, and single-instance guard.
-- **Android App & Home Screen Widgets**: Capacitor + embedded Node.js Android app with `1×1` and `2×1` home screen widgets.
+- **Android App & Home Screen Widgets**: Capacitor + embedded Node.js Android app with `1×1` and `2×1` home screen widgets. Uses an `AlarmManager` + `goAsync()` direct-refresh hybrid (with `WorkManager` fallback) to keep 15-minute periodic and 5-minute pre-alarm background updates reliable even after the app is swiped away.
 
 ## Windows PC Setup
 

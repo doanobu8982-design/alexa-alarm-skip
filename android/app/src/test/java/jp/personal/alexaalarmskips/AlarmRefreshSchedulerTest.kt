@@ -1,8 +1,10 @@
 package jp.personal.alexaalarmskips
 
 import androidx.work.BackoffPolicy
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OutOfQuotaPolicy
+import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -72,5 +74,102 @@ class AlarmRefreshSchedulerTest {
         } finally {
             AlarmWidgetPlugin.resetInFlightForTest()
         }
+    }
+
+    @Test
+    fun ensurePeriodicWorkInternal_usesUpdatePolicyAndSchedulesPeriodicAlarm() {
+        var capturedName: String? = null
+        var capturedPolicy: ExistingPeriodicWorkPolicy? = null
+        var capturedRequest: PeriodicWorkRequest? = null
+        var alarmScheduledCount = 0
+
+        AlarmRefreshScheduler.ensurePeriodicWorkInternal(
+            enqueuePeriodic = { name, policy, request ->
+                capturedName = name
+                capturedPolicy = policy
+                capturedRequest = request
+            },
+            scheduleAlarm = {
+                alarmScheduledCount += 1
+            }
+        )
+
+        assertEquals(AlarmRefreshScheduler.PERIODIC_WORK_NAME, capturedName)
+        assertEquals(ExistingPeriodicWorkPolicy.UPDATE, capturedPolicy)
+        assertEquals(NetworkType.CONNECTED, capturedRequest?.workSpec?.constraints?.requiredNetworkType)
+        assertEquals(AlarmRefreshScheduler.PERIODIC_INTERVAL_MS, capturedRequest?.workSpec?.intervalDuration)
+        assertEquals(1, alarmScheduledCount)
+    }
+
+    @Test
+    fun scheduleExactOrFallbackInternal_usesExactWhenAllowed() {
+        var exactCount = 0
+        var inexactCount = 0
+
+        AlarmRefreshScheduler.scheduleExactOrFallbackInternal(
+            canScheduleExact = true,
+            setExact = { exactCount += 1 },
+            setInexact = { inexactCount += 1 }
+        )
+
+        assertEquals(1, exactCount)
+        assertEquals(0, inexactCount)
+    }
+
+    @Test
+    fun scheduleExactOrFallbackInternal_fallsBackToInexactWhenNotAllowed() {
+        var exactCount = 0
+        var inexactCount = 0
+
+        AlarmRefreshScheduler.scheduleExactOrFallbackInternal(
+            canScheduleExact = false,
+            setExact = { exactCount += 1 },
+            setInexact = { inexactCount += 1 }
+        )
+
+        assertEquals(0, exactCount)
+        assertEquals(1, inexactCount)
+    }
+
+    @Test
+    fun scheduleExactOrFallbackInternal_fallsBackToInexactOnSecurityException() {
+        var exactCount = 0
+        var inexactCount = 0
+
+        AlarmRefreshScheduler.scheduleExactOrFallbackInternal(
+            canScheduleExact = true,
+            setExact = {
+                exactCount += 1
+                throw SecurityException("Exact alarm permission denied")
+            },
+            setInexact = { inexactCount += 1 }
+        )
+
+        assertEquals(1, exactCount)
+        assertEquals(1, inexactCount)
+    }
+
+    @Test
+    fun computePreAlarmDelayMs_subtractsFiveMinutesAndClampsToMinDelay() {
+        val nowMs = 1_000_000L
+        val futureAlarmMs = nowMs + 10L * 60L * 1000L
+        assertEquals(5L * 60L * 1000L, AlarmRefreshScheduler.computePreAlarmDelayMs(futureAlarmMs, nowMs))
+
+        val imminentAlarmMs = nowMs + 60_000L
+        assertEquals(
+            AlarmRefreshScheduler.MIN_PRE_ALARM_DELAY_MS,
+            AlarmRefreshScheduler.computePreAlarmDelayMs(imminentAlarmMs, nowMs)
+        )
+    }
+
+    @Test
+    fun shortTimeoutOkHttpClient_enforcesSevenSecondCallTimeout() {
+        val client = AlexaDirectClient.shortTimeoutOkHttpClient()
+        assertEquals(4_000, client.connectTimeoutMillis)
+        assertEquals(5_000, client.readTimeoutMillis)
+        assertEquals(4_000, client.writeTimeoutMillis)
+        assertEquals(7_000, client.callTimeoutMillis)
+        assertFalse(client.followRedirects)
+        assertFalse(client.followSslRedirects)
     }
 }

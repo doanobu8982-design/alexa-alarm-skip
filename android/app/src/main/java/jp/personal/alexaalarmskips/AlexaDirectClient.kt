@@ -1492,5 +1492,16 @@ class AlexaDirectClient(
                 .followSslRedirects(false)
                 .build()
         }
+
+        fun shortTimeoutOkHttpClient(): OkHttpClient {
+            return OkHttpClient.Builder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .writeTimeout(4, TimeUnit.SECONDS)
+                .callTimeout(7, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+        }
     }
 }

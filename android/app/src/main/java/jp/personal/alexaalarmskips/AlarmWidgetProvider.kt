@@ -38,6 +38,11 @@ class AlarmWidgetProvider : AppWidgetProvider() {
         AlarmRefreshScheduler.ensurePeriodicWork(context)
     }
 
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        AlarmRefreshScheduler.cancelAllAlarms(context)
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
