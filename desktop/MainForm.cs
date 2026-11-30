@@ -14,12 +14,15 @@ internal sealed class MainForm : Form
     private readonly NodeServerHost _nodeHost = new();
     private readonly Action? _onBeginShutdown;
     private bool _initialNavigationShown;
+    private volatile bool _isClosing;
     private bool _isShuttingDown;
     private bool _shutdownCompleted;
+    private bool _unexpectedExitNotified;
 
     public MainForm(Action? onBeginShutdown = null)
     {
         _onBeginShutdown = onBeginShutdown;
+        _nodeHost.UnexpectedExit += OnNodeUnexpectedExit;
         Text = DesktopConstants.AppDisplayName;
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.Manual;
@@ -145,6 +148,7 @@ internal sealed class MainForm : Form
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             _webView.CoreWebView2.Settings.IsZoomControlEnabled = false;
             _webView.CoreWebView2.NewWindowRequested += OnWebViewNewWindowRequested;
+            _webView.CoreWebView2.ProcessFailed += OnWebViewProcessFailed;
             _webView.NavigationCompleted += OnWebViewNavigationCompleted;
             _webView.Source = new Uri($"http://127.0.0.1:{port}/");
         }
@@ -183,8 +187,45 @@ internal sealed class MainForm : Form
         }
     }
 
+    private void OnWebViewProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        if (_isClosing || _isShuttingDown || IsDisposed)
+        {
+            return;
+        }
+
+        AppLogger.Error("WebView2", $"WebView2 プロセスが異常終了しました (Kind={e.ProcessFailedKind}, Reason={e.Reason})。");
+
+        void ShowNotice()
+        {
+            if (_isClosing || _isShuttingDown || IsDisposed)
+            {
+                return;
+            }
+            ShowFatalError(
+                $"画面表示プロセス (WebView2) でエラーが発生しました ({e.ProcessFailedKind})。\nアプリを再起動してください。\n\nログ保存先:\n{AppLogger.LogFilePath}");
+        }
+
+        if (InvokeRequired)
+        {
+            BeginInvoke(ShowNotice);
+            return;
+        }
+        ShowNotice();
+    }
+
     private void OnWebViewNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        if (!e.IsSuccess && !_isClosing && !_isShuttingDown)
+        {
+            if (e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+            {
+                AppLogger.Warn(
+                    "WebView2",
+                    $"ナビゲーションに失敗しました (WebErrorStatus={e.WebErrorStatus}, NavigationId={e.NavigationId})。");
+            }
+        }
+
         if (_initialNavigationShown)
         {
             return;
@@ -193,8 +234,35 @@ internal sealed class MainForm : Form
         _webView.Visible = true;
     }
 
+    private void OnNodeUnexpectedExit(int exitCode, string stderrSummary)
+    {
+        if (_isClosing || _isShuttingDown || IsDisposed)
+        {
+            return;
+        }
+
+        void ShowNotice()
+        {
+            if (_isClosing || _isShuttingDown || IsDisposed || _unexpectedExitNotified)
+            {
+                return;
+            }
+            _unexpectedExitNotified = true;
+            ShowFatalError(
+                $"バックエンドサーバーが予期せず終了しました (ExitCode={exitCode})。\nアプリを再起動してください。\n\nログ保存先:\n{AppLogger.LogFilePath}");
+        }
+
+        if (InvokeRequired)
+        {
+            BeginInvoke(ShowNotice);
+            return;
+        }
+        ShowNotice();
+    }
+
     protected override async void OnFormClosing(FormClosingEventArgs e)
     {
+        _isClosing = true;
         if (_shutdownCompleted)
         {
             base.OnFormClosing(e);
@@ -231,6 +299,7 @@ internal sealed class MainForm : Form
 
     private async Task ForceCloseAsync()
     {
+        _isClosing = true;
         _isShuttingDown = true;
         await _nodeHost.ShutdownGracefullyAsync();
         _shutdownCompleted = true;

@@ -1204,8 +1204,10 @@ const PAGE = `<!DOCTYPE html>
   function sendHeartbeat() {
     fetch('/api/heartbeat').catch(function () {});
   }
-  sendHeartbeat();
-  setInterval(sendHeartbeat, 1000);
+  if (!DESKTOP_HOST_MODE) {
+    sendHeartbeat();
+    setInterval(sendHeartbeat, 1000);
+  }
 
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'hidden') {
@@ -1443,7 +1445,6 @@ function listenServer(port) {
     listenIpv6Loopback(actualPort);
     if (DESKTOP_HOST_MODE) {
       process.stdout.write(`${DESKTOP_HOST_READY_PREFIX}${JSON.stringify({ port: actualPort })}\n`);
-      windowManager.startHeartbeatWatchdog();
       return;
     }
     console.log(`Alexa アラーム管理アプリが起動しました: http://localhost:${actualPort}/`);

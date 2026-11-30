@@ -19,7 +19,13 @@ internal sealed class NodeServerHost : IDisposable
     private Process? _process;
     private SafeJobHandle? _jobHandle;
     private CancellationTokenSource? _outputPumpCts;
+    private volatile bool _isStopping;
     private bool _disposed;
+
+    /// <summary>
+    /// Occurs when the Node.js backend exits unexpectedly after startup has completed.
+    /// </summary>
+    public event Action<int, string>? UnexpectedExit;
 
     /// <summary>
     /// Gets the local HTTP port assigned to the running Node.js server.
@@ -124,7 +130,7 @@ internal sealed class NodeServerHost : IDisposable
 
         _ = PumpStdoutAsync(process.StandardOutput, portTcs, pumpCt);
         _ = PumpStderrAsync(process.StandardError, pumpCt);
-        _ = WatchEarlyExitAsync(process, portTcs);
+        _ = WatchProcessExitAsync(process, portTcs);
 
         using var timeoutCts = new CancellationTokenSource(DesktopConstants.NodeStartupTimeoutMs);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
@@ -148,6 +154,7 @@ internal sealed class NodeServerHost : IDisposable
     /// </summary>
     public async Task ShutdownGracefullyAsync()
     {
+        _isStopping = true;
         Process? proc = _process;
         if (proc is null || proc.HasExited)
         {
@@ -258,6 +265,13 @@ internal sealed class NodeServerHost : IDisposable
                     break;
                 }
 
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                AppLogger.Warn("NodeStderr", line);
+
                 lock (_stderrLock)
                 {
                     if (_recentStderrLines.Count >= MaxStderrLines)
@@ -278,20 +292,43 @@ internal sealed class NodeServerHost : IDisposable
         }
     }
 
-    private async Task WatchEarlyExitAsync(Process proc, TaskCompletionSource<int> portTcs)
+    private async Task WatchProcessExitAsync(Process proc, TaskCompletionSource<int> portTcs)
     {
         try
         {
             await proc.WaitForExitAsync().ConfigureAwait(false);
             if (!portTcs.Task.IsCompleted)
             {
-                portTcs.TrySetException(new InvalidOperationException(
-                    BuildDiagnosticMessage($"バックエンドサーバーが起動完了前に終了しました (ExitCode={proc.ExitCode})。")));
+                string message = BuildDiagnosticMessage($"バックエンドサーバーが起動完了前に終了しました (ExitCode={proc.ExitCode})。");
+                AppLogger.Error("NodeServerHost", message);
+                portTcs.TrySetException(new InvalidOperationException(message));
+                return;
+            }
+
+            if (portTcs.Task.IsCompletedSuccessfully && !_isStopping && !_disposed)
+            {
+                string summary = GetSanitizedStderrSummary();
+                AppLogger.Error(
+                    "NodeServerHost",
+                    $"バックエンドサーバーが起動後に予期せず終了しました (ExitCode={proc.ExitCode})。{(string.IsNullOrEmpty(summary) ? string.Empty : Environment.NewLine + summary)}");
+                UnexpectedExit?.Invoke(proc.ExitCode, summary);
             }
         }
         catch
         {
             // Ignore if already disposed.
+        }
+    }
+
+    private string GetSanitizedStderrSummary()
+    {
+        lock (_stderrLock)
+        {
+            if (_recentStderrLines.Count == 0)
+            {
+                return string.Empty;
+            }
+            return AppLogger.Sanitize(string.Join(Environment.NewLine, _recentStderrLines));
         }
     }
 
@@ -374,6 +411,7 @@ internal sealed class NodeServerHost : IDisposable
         {
             return;
         }
+        _isStopping = true;
         _disposed = true;
         CleanupHandles();
     }

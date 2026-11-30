@@ -25,6 +25,15 @@ internal static class DesktopConstants
     internal const string WebView2DataSubDir = "WebView2";
     internal const string WindowStateFileName = "window-state.json";
 
+    public const string LogDirectoryName = "logs";
+    public const string LogFileName = "app.log";
+    public const string RotatedLogFileName = "app.log.1";
+    public const long MaxLogFileBytes = 1024 * 1024; // 1 MB
+
+    internal static string AppDataDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        LocalAppDataDirName);
+
     internal const string EntryScriptRelPath = @"prototype\web-ui.js";
     internal const string DesktopHostArg = "--desktop-host";
     internal const string NodeReadyPrefix = "__ALEXA_HOST_READY__ ";

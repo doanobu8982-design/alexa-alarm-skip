@@ -16,6 +16,19 @@ internal static class Program
             return;
         }
 
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) =>
+        {
+            AppLogger.Error("Program", "UI スレッドで未処理例外が発生しました。", e.Exception);
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            AppLogger.Error(
+                "Program",
+                $"AppDomain で未処理例外が発生しました (IsTerminating={e.IsTerminating})。",
+                e.ExceptionObject as Exception);
+        };
+
         ApplicationConfiguration.Initialize();
         Application.SetColorMode(SystemColorMode.Dark);
 

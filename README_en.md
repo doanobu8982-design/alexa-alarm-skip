@@ -17,7 +17,7 @@ A personal utility (Windows Desktop App / Android App / CLI) that lets you skip 
 - **24-Hour Timeline**: Inspect alarms scheduled to ring within the next 24 hours in chronological order.
 - **One-Tap Next-Occurrence Skip / Restore**: Skip or restore only the next alarm occurrence without breaking the recurring rule.
 - **Cloud Differential Sync**: Synchronizes skipped and active states based on Alexa cloud state.
-- **Windows Standalone Desktop App**: `.NET 10` WinForms + WebView2 host window with dark mode, window position persistence, and single-instance guard.
+- **Windows Standalone Desktop App**: `.NET 10` WinForms + WebView2 host window with dark mode, window position persistence, single-instance guard, and stable long-running / sleep-resume behavior. Diagnostic logs are written to `%LOCALAPPDATA%\AlexaAlarmSkip\logs\app.log` (with sensitive data redacted and 1 MB rotation).
 - **Android App & Home Screen Widgets**: Capacitor + embedded Node.js Android app with `1×1` and `2×1` home screen widgets. Uses an `AlarmManager` + `goAsync()` direct-refresh hybrid (with `WorkManager` fallback) to keep 15-minute periodic and 5-minute pre-alarm background updates reliable even after the app is swiped away.
 
 ## Windows PC Setup

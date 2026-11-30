@@ -1344,6 +1344,165 @@ describe('prototype/web-ui.js --desktop-host mode', () => {
     }
   });
 
+  it('does not start heartbeat watchdog or 1s frontend heartbeat polling in --desktop-host mode', async () => {
+    const { spawn } = require('node:child_process');
+    const vm = require('vm');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alexa-desktop-no-hb-'));
+    const cookiePath = path.join(tempDir, 'missing-cookie.json');
+    const preloadPath = path.join(tempDir, 'preload.js');
+    const windowManagerPath = path.resolve(__dirname, '..', 'src', 'desktop', 'window-manager.js');
+    const scriptPath = path.resolve(__dirname, '..', 'prototype', 'web-ui.js');
+
+    fs.writeFileSync(
+      preloadPath,
+      [
+        "const wm = require(" + JSON.stringify(windowManagerPath) + ");",
+        "const origCreate = wm.createWindowManager;",
+        "wm.createWindowManager = function patchedCreateWindowManager(opts) {",
+        "  const mgr = origCreate(opts);",
+        "  const origStart = mgr.startHeartbeatWatchdog;",
+        "  mgr.startHeartbeatWatchdog = function () {",
+        "    process.stdout.write('__WATCHDOG_CALLED__\\n');",
+        "    return origStart.apply(this, arguments);",
+        "  };",
+        "  return mgr;",
+        "};",
+      ].join('\n'),
+      'utf8'
+    );
+
+    const child = spawn(process.execPath, ['-r', preloadPath, scriptPath, '--desktop-host'], {
+      env: {
+        ...process.env,
+        ALEXA_WEB_PORT: '0',
+        ALEXA_COOKIE_FILE: cookiePath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdoutBuf = '';
+    try {
+      const readyPayload = await new Promise((resolve, reject) => {
+        let stderrBuf = '';
+        const timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting for __ALEXA_HOST_READY__. stdout=${stdoutBuf} stderr=${stderrBuf}`));
+        }, 10000);
+
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => {
+          stdoutBuf += chunk;
+          for (const line of stdoutBuf.split(/\r?\n/)) {
+            if (line.startsWith('__ALEXA_HOST_READY__ ')) {
+              clearTimeout(timer);
+              resolve(JSON.parse(line.slice('__ALEXA_HOST_READY__ '.length)));
+              return;
+            }
+          }
+        });
+        child.stderr.on('data', (chunk) => {
+          stderrBuf += chunk;
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Child exited prematurely with code ${code}. stdout=${stdoutBuf} stderr=${stderrBuf}`));
+        });
+      });
+
+      assert.equal(stdoutBuf.includes('__WATCHDOG_CALLED__'), false);
+
+      const html = await new Promise((resolve, reject) => {
+        http.get(`http://127.0.0.1:${readyPayload.port}/`, (res) => {
+          assert.equal(res.statusCode, 200);
+          let raw = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => { raw += c; });
+          res.on('end', () => resolve(raw));
+        }).on('error', reject);
+      });
+
+      assert.match(html, /data-desktop-host="1"/);
+
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch, 'Expected inline <script> in --desktop-host HTML');
+
+      const fetchUrls = [];
+      const intervalDelays = [];
+      const noopEl = {
+        textContent: '',
+        title: '',
+        className: '',
+        hidden: false,
+        disabled: false,
+        innerHTML: '',
+        classList: { add() {}, remove() {} },
+        setAttribute() {},
+        addEventListener() {},
+      };
+
+      vm.runInNewContext(scriptMatch[1], {
+        window: {
+          location: { origin: `http://127.0.0.1:${readyPayload.port}` },
+          open() {},
+          addEventListener() {},
+        },
+        document: {
+          visibilityState: 'visible',
+          documentElement: {
+            getAttribute: (attr) => (attr === 'data-desktop-host' ? '1' : null),
+          },
+          getElementById: () => noopEl,
+          addEventListener() {},
+        },
+        navigator: { sendBeacon: () => true },
+        console,
+        setInterval: (_fn, ms) => {
+          intervalDelays.push(ms);
+          return intervalDelays.length;
+        },
+        clearInterval: () => {},
+        fetch: (url) => {
+          fetchUrls.push(url);
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ active: [], skipped: [], deviceCount: 0, checkedAt: '00:00:00' }),
+          });
+        },
+      });
+
+      assert.equal(fetchUrls.includes('/api/heartbeat'), false);
+      assert.equal(intervalDelays.includes(1000), false);
+      assert.equal(intervalDelays.includes(60000), true);
+
+      const exitPromise = new Promise((resolve) => {
+        child.once('exit', (code) => resolve(code));
+      });
+      await new Promise((resolve, reject) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: readyPayload.port,
+          path: '/api/shutdown',
+          method: 'POST',
+        }, (res) => {
+          assert.equal(res.statusCode, 200);
+          res.resume();
+          res.on('end', resolve);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      const exitCode = await exitPromise;
+      assert.equal(exitCode, 0);
+      assert.equal(stdoutBuf.includes('__WATCHDOG_CALLED__'), false);
+    } finally {
+      if (child.exitCode === null && !child.killed) {
+        child.kill('SIGKILL');
+      }
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('serves focus-visible CSS and mouse click blur handler to prevent focus ring on mouse clicks', async () => {
     const vm = require('vm');
     const { handleRequest: webUiHandleRequest } = require('../prototype/web-ui');
