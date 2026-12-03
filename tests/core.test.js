@@ -350,9 +350,28 @@ describe('alarm-service.js pure functions', () => {
         originalTime: '07:00:00.000',
         trigger: { scheduledTime: '2026-11-16T07:00:00+09:00' },
       },
-      // Active within past grace (30s ago)
+      // Active 1s in the future (nowMs + 1000)
       {
         notificationIndex: 'a1',
+        type: 'MusicAlarm',
+        status: 'ON',
+        deviceSerialNumber: 'S1',
+        originalDate: '2026-11-15',
+        originalTime: '10:00:01.000',
+        trigger: { scheduledTime: '2026-11-15T10:00:01+09:00' },
+      },
+      // Just passed (nowMs and 30s ago) must be excluded from active
+      {
+        notificationIndex: 'past-exact',
+        type: 'Alarm',
+        status: 'ON',
+        deviceSerialNumber: 'S1',
+        originalDate: '2026-11-15',
+        originalTime: '10:00:00.000',
+        trigger: { scheduledTime: '2026-11-15T10:00:00+09:00' },
+      },
+      {
+        notificationIndex: 'past-30s',
         type: 'MusicAlarm',
         status: 'ON',
         deviceSerialNumber: 'S1',
@@ -470,6 +489,53 @@ describe('alarm-service.js pure functions', () => {
     assert.equal(res.skipped[0].id, 'real-multi-1');
     assert.equal(res.skipped[0].recurringText, '毎週 月・火・金');
     assert.equal(res.skipped[0].whenMs, Date.parse('2026-11-27T08:45:00+09:00'));
+  });
+
+  it('classifyNotifications excludes recurring alarm right after scheduled time without misclassifying as skipped', () => {
+    const now = Date.parse('2026-11-15T07:00:05+09:00');
+    const deviceMap = { S1: 'Echo Show' };
+    const notifications = [
+      {
+        notificationIndex: 'rec-just-passed',
+        type: 'Alarm',
+        status: 'ON',
+        deviceSerialNumber: 'S1',
+        recurringPattern: 'P1D',
+        originalDate: '2026-11-15',
+        originalTime: '07:00:00.000',
+        trigger: { scheduledTime: '2026-11-15T07:00:00+09:00' },
+      },
+    ];
+
+    const res = classifyNotifications(notifications, deviceMap, now);
+    assert.equal(res.active.length, 0);
+    assert.equal(res.skipped.length, 0);
+  });
+
+  it('classifyNotifications excludes skipped alarms whose expectedNextMs is beyond 24h, and includes within 24h', () => {
+    const deviceMap = { S1: 'Echo Show' };
+    const thursdaySkippedToNextWeek = {
+      notificationIndex: 'thu-1',
+      type: 'Alarm',
+      status: 'ON',
+      deviceSerialNumber: 'S1',
+      recurringPattern: 'XXXX-WXX-4',
+      originalDate: '2026-11-26',
+      originalTime: '08:00:00.000',
+      trigger: { scheduledTime: '2026-11-26T08:00:00+09:00' },
+    };
+
+    // Friday 10:00 -> next Thursday (2026-11-19 08:00) is ~6 days away (>24h): must NOT appear in skipped or active
+    const nowFriday = Date.parse('2026-11-13T10:00:00+09:00');
+    const resFriday = classifyNotifications([thursdaySkippedToNextWeek], deviceMap, nowFriday);
+    assert.equal(resFriday.active.length, 0);
+    assert.equal(resFriday.skipped.length, 0);
+
+    // Wednesday 10:00 -> next Thursday (2026-11-19 08:00) is 22h away (<=24h): must appear in skipped
+    const nowWednesday = Date.parse('2026-11-18T10:00:00+09:00');
+    const resWednesday = classifyNotifications([thursdaySkippedToNextWeek], deviceMap, nowWednesday);
+    assert.equal(resWednesday.active.length, 0);
+    assert.deepEqual(resWednesday.skipped.map((x) => x.id), ['thu-1']);
   });
 
   it('buildWidgetSummary builds summary for 0, 1, and multiple alarms', () => {
@@ -2321,19 +2387,17 @@ describe('alexa-auth.js listener cleanup & UI loading/auto-refresh', () => {
     });
 
     await new Promise((r) => setTimeout(r, 20));
-    // Serialized: only 1st request should have started while 1st is pending
-    assert.equal(maxInFlight, 1);
-    assert.equal(mutationRequests.length, 1);
+    // Frontend dispatches both HTTP requests immediately so server-side queue owns them even if WebView closes
+    assert.equal(maxInFlight, 2);
+    assert.equal(mutationRequests.length, 2);
     assert.equal(mutationRequests[0].id, 'a-1');
+    assert.equal(mutationRequests[1].id, 'a-2');
 
-    // Fail 1st request (HTTP 500) -> 2nd request must still run, and a-2 must stay in skipped (not lost)
+    // Fail 1st request (HTTP 500) -> 2nd request must still complete, and a-2 must stay in skipped (not lost)
     inFlightCount -= 1;
     deferred[0].resolve({ ok: false, status: 500, json: async () => ({ error: 'boom' }) });
     await new Promise((r) => setTimeout(r, 30));
 
-    assert.equal(maxInFlight, 1);
-    assert.equal(mutationRequests.length, 2);
-    assert.equal(mutationRequests[1].id, 'a-2');
     assert.equal(elements.skippedList.innerHTML.includes('08:30'), true);
 
     // Complete 2nd request -> mid-queue a-1 was rolled back, a-2 is skipped
@@ -2352,5 +2416,296 @@ describe('alexa-auth.js listener cleanup & UI loading/auto-refresh', () => {
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(elements.skippedList.innerHTML.includes('08:30'), true);
     assert.equal(elements.timelineList.innerHTML.includes('08:00'), true);
+  });
+
+  it('prototype/web-ui.js prunes expired alarm at +1s, restarts 60s timer, syncs at +20s, and skips duplicate sync within 5s', async () => {
+    const vm = require('vm');
+    const { handleRequest: webUiHandleRequest } = require('../prototype/web-ui');
+    const htmlRes = await new Promise((resolve, reject) => {
+      const srv = http.createServer(webUiHandleRequest);
+      srv.listen(0, '127.0.0.1', () => {
+        const port = srv.address().port;
+        http.get(`http://127.0.0.1:${port}/`, (res) => {
+          let raw = '';
+          res.on('data', (c) => { raw += c; });
+          res.on('end', () => { srv.close(() => resolve(raw)); });
+        }).on('error', reject);
+      });
+    });
+
+    const scriptMatch = htmlRes.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+
+    const makeEl = () => ({
+      textContent: '',
+      title: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      innerHTML: '',
+      _listeners: {},
+      classList: { add() {}, remove() {} },
+      setAttribute() {},
+      addEventListener(type, fn) { this._listeners[type] = fn; },
+    });
+    const elements = {
+      statusBar: makeEl(),
+      loadingOverlay: makeEl(),
+      metaText: makeEl(),
+      loginCard: makeEl(),
+      timelineList: makeEl(),
+      skippedList: makeEl(),
+      tabActiveBtn: makeEl(),
+      tabSkippedBtn: makeEl(),
+      activeCountText: makeEl(),
+      skippedCountText: makeEl(),
+      panelActive: makeEl(),
+      panelSkipped: makeEl(),
+      restoreAllBtn: makeEl(),
+      refreshBtn: makeEl(),
+      openLoginBtn: makeEl(),
+    };
+
+    let fakeNow = 1_700_000_000_000;
+    let nextTimerId = 1;
+    const timeouts = new Map();
+    const intervals = new Map();
+    let intervalResetCount = 0;
+    let alarmsFetchCount = 0;
+
+    const a1 = {
+      id: 'a-1', notificationIndex: 'a-1', deviceName: 'Echo', type: 'Alarm', label: '',
+      recurringText: '毎日', originalDate: '2026-11-20', originalTime: '08:00:00.000',
+      timeText: '08:00', dayBadge: '今日 (金)', dateLabel: '今日 11/20 (金)', dateKey: '2026-11-20',
+      whenMs: fakeNow + 10_000,
+    };
+    const a2 = {
+      id: 'a-2', notificationIndex: 'a-2', deviceName: 'Echo', type: 'Alarm', label: '',
+      recurringText: '毎日', originalDate: '2026-11-20', originalTime: '08:30:00.000',
+      timeText: '08:30', dayBadge: '今日 (金)', dateLabel: '今日 11/20 (金)', dateKey: '2026-11-20',
+      whenMs: fakeNow + 40_000,
+    };
+
+    const FakeDate = class extends Date {
+      constructor(...args) {
+        super(...(args.length === 0 ? [fakeNow] : args));
+      }
+      static now() { return fakeNow; }
+    };
+
+    vm.runInNewContext(scriptMatch[1], {
+      Date: FakeDate,
+      window: { location: { origin: 'http://127.0.0.1' }, open() {}, addEventListener() {} },
+      document: {
+        visibilityState: 'visible',
+        getElementById: (id) => elements[id] || makeEl(),
+        addEventListener() {},
+      },
+      navigator: { sendBeacon: () => true },
+      console,
+      setTimeout: (fn, delay) => {
+        const id = nextTimerId++;
+        timeouts.set(id, { fn, delay });
+        return id;
+      },
+      clearTimeout: (id) => { timeouts.delete(id); },
+      setInterval: (fn, delay) => {
+        if (delay === 60000) intervalResetCount += 1;
+        const id = nextTimerId++;
+        intervals.set(id, { fn, delay });
+        return id;
+      },
+      clearInterval: (id) => { intervals.delete(id); },
+      fetch: (url) => {
+        if (url === '/api/heartbeat') {
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+        }
+        if (url === '/api/alarms') {
+          alarmsFetchCount += 1;
+          const activeList = fakeNow >= a1.whenMs ? [a2] : [a1, a2];
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ active: activeList, skipped: [], deviceCount: 1, checkedAt: '08:00:00' }),
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(alarmsFetchCount, 1);
+    assert.equal(elements.timelineList.innerHTML.includes('08:00'), true);
+    assert.equal(elements.timelineList.innerHTML.includes('08:30'), true);
+
+    // +1s prune timer should be scheduled for a1 (10_000 + 1_000 = 11_000ms)
+    const pruneEntry = Array.from(timeouts.entries()).find(([, v]) => v.delay === 11_000);
+    assert.ok(pruneEntry, 'expected +1s prune timer at 11000ms');
+
+    const resetsBeforePrune = intervalResetCount;
+    fakeNow += 11_000;
+    timeouts.delete(pruneEntry[0]);
+    pruneEntry[1].fn();
+
+    // Local UI immediately drops 08:00 and promotes 08:30 without extra /api/alarms fetch
+    assert.equal(alarmsFetchCount, 1);
+    assert.equal(elements.timelineList.innerHTML.includes('08:00'), false);
+    assert.equal(elements.timelineList.innerHTML.includes('08:30'), true);
+    assert.equal(intervalResetCount, resetsBeforePrune + 1);
+
+    // +20s sync timer should be scheduled (a1.whenMs + 20_000 - fakeNow = 19_000ms)
+    const syncEntry = Array.from(timeouts.entries()).find(([, v]) => v.delay === 19_000);
+    assert.ok(syncEntry, 'expected +20s post-alarm sync timer at 19000ms');
+
+    // Simulate manual refresh 2s before +20s sync fires -> +20s sync must skip duplicate fetch
+    fakeNow += 17_000;
+    elements.refreshBtn._listeners.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(alarmsFetchCount, 2);
+
+    fakeNow += 2_000;
+    timeouts.delete(syncEntry[0]);
+    syncEntry[1].fn();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(alarmsFetchCount, 2, 'should skip duplicate /api/alarms within MIN_SYNC_GAP_MS');
+  });
+
+  it('prototype/web-ui.js --desktop-host serializes 3 concurrent skips, survives client socket abort, and drains all 3 before /api/shutdown exits', async () => {
+    const { spawn } = require('child_process');
+    const tmpDir = createTempDir();
+    const cookieFile = path.join(tmpDir, 'mock-cookie.json');
+    const stateFile = path.join(tmpDir, 'mock-state.json');
+    const preloadFile = path.join(tmpDir, 'mock-preload.js');
+    fs.writeFileSync(cookieFile, JSON.stringify({ cookie: 'mock=ok', macDms: { k: 1 } }), 'utf8');
+    fs.writeFileSync(stateFile, JSON.stringify({ completed: [], maxInFlight: 0 }), 'utf8');
+
+    const preloadCode = `
+      const fs = require('fs');
+      const { EventEmitter } = require('events');
+      const Module = require('module');
+      const stateFile = ${JSON.stringify(stateFile)};
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const completed = [];
+      class MockAlexa extends EventEmitter {
+        constructor() {
+          super();
+          this.endpoints = { alexaApiUrl: 'https://alexa.amazon.co.jp' };
+        }
+        init(_opts, cb) { process.nextTick(() => cb && cb(null)); }
+        getDevices(cb) { process.nextTick(() => cb(null, { devices: [{ serialNumber: 'DEV1', accountName: 'Echo' }] })); }
+        getNotifications(_cached, cb) {
+          const soon = new Date(Date.now() + 3600000).toISOString();
+          process.nextTick(() => cb(null, {
+            notifications: ['s-1', 's-2', 's-3'].map((id) => ({
+              notificationIndex: id,
+              type: 'Alarm',
+              status: 'ON',
+              deviceSerialNumber: 'DEV1',
+              recurringPattern: 'P1D',
+              sound: { id: 'system_alerts_melodic_01' },
+              trigger: { scheduledTime: soon },
+            })),
+          }));
+        }
+        cancelNotification(notif, cb) {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          setTimeout(() => {
+            inFlight -= 1;
+            completed.push(notif.notificationIndex);
+            fs.writeFileSync(stateFile, JSON.stringify({ completed, maxInFlight }), 'utf8');
+            cb(null);
+          }, 50);
+        }
+      }
+      const origLoad = Module._load;
+      Module._load = function (request, parent, isMain) {
+        if (request === 'alexa-remote2') return MockAlexa;
+        return origLoad.apply(this, arguments);
+      };
+    `;
+    fs.writeFileSync(preloadFile, preloadCode, 'utf8');
+
+    const child = spawn(process.execPath, ['-r', preloadFile, path.join(__dirname, '..', 'prototype', 'web-ui.js'), '--desktop-host'], {
+      env: { ...process.env, ALEXA_COOKIE_FILE: cookieFile, ALEXA_WEB_PORT: '0' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      const port = await new Promise((resolve, reject) => {
+        let buf = '';
+        const timer = setTimeout(() => reject(new Error('timeout waiting for ready')), 5000);
+        child.stdout.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          const m = buf.match(/__ALEXA_HOST_READY__\s+(\{.*\})/);
+          if (m) {
+            clearTimeout(timer);
+            resolve(JSON.parse(m[1]).port);
+          }
+        });
+        child.on('error', reject);
+      });
+
+      const sendSkipAndMaybeAbort = (id, abortAfterMs) => new Promise((resolve) => {
+        const body = JSON.stringify({ id });
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/api/alarms/skip',
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+        }, (res) => {
+          res.resume();
+          res.on('end', resolve);
+        });
+        req.on('error', () => resolve());
+        req.write(body);
+        req.end();
+        if (abortAfterMs !== null) {
+          setTimeout(() => {
+            req.destroy();
+            resolve();
+          }, abortAfterMs);
+        }
+      });
+
+      // Fire 3 skip requests concurrently; abort the 2nd & 3rd sockets right after body flush (simulating WebView2 dispose)
+      await Promise.all([
+        sendSkipAndMaybeAbort('s-1', 10),
+        sendSkipAndMaybeAbort('s-2', 10),
+        sendSkipAndMaybeAbort('s-3', 10),
+      ]);
+
+      // Immediately request shutdown while serverMutationQueue is still running
+      const shutdownPromise = new Promise((resolve, reject) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/api/shutdown',
+          method: 'POST',
+        }, (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+
+      const [shutdownStatus, exitCode] = await Promise.all([
+        shutdownPromise,
+        new Promise((resolve) => child.on('exit', (code) => resolve(code))),
+      ]);
+
+      assert.equal(shutdownStatus, 200);
+      assert.equal(exitCode, 0);
+
+      const finalState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      assert.equal(finalState.maxInFlight, 1, 'server must serialize concurrent mutations');
+      assert.deepEqual(finalState.completed, ['s-1', 's-2', 's-3']);
+    } finally {
+      if (!child.killed) child.kill();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

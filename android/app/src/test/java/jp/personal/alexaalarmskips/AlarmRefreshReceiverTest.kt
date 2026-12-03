@@ -13,6 +13,7 @@ import java.io.File
 class AlarmRefreshReceiverTest {
 
     private class FakeReceiverActions(
+        private val nextWidgetAlarmMs: Long? = null,
         private val outcomeProvider: (String) -> RefreshOutcome = { RefreshOutcome.Success(null) }
     ) : ReceiverActions {
         val callLog = mutableListOf<String>()
@@ -21,6 +22,10 @@ class AlarmRefreshReceiverTest {
         var enqueueImmediateArgs = mutableListOf<Boolean>()
         var executeCalls = mutableListOf<Triple<String, Boolean, Boolean>>()
         var markFallbackCount = 0
+        var updateWidgetsOnlyCount = 0
+        var scheduledPostAlarmTimes = mutableListOf<Long>()
+        var cancelPostAlarmCount = 0
+        var enqueuePostAlarmSyncCount = 0
 
         override fun ensurePeriodicWork() {
             callLog.add("ensurePeriodicWork")
@@ -50,6 +55,27 @@ class AlarmRefreshReceiverTest {
         override fun markFallbackWorker() {
             callLog.add("markFallbackWorker")
             markFallbackCount += 1
+        }
+
+        override fun updateWidgetsOnly(): Long? {
+            callLog.add("updateWidgetsOnly")
+            updateWidgetsOnlyCount += 1
+            return nextWidgetAlarmMs
+        }
+
+        override fun schedulePostAlarmDisplay(alarmTimeMs: Long) {
+            callLog.add("schedulePostAlarmDisplay:$alarmTimeMs")
+            scheduledPostAlarmTimes.add(alarmTimeMs)
+        }
+
+        override fun cancelPostAlarmDisplay() {
+            callLog.add("cancelPostAlarmDisplay")
+            cancelPostAlarmCount += 1
+        }
+
+        override fun enqueuePostAlarmSync() {
+            callLog.add("enqueuePostAlarmSync")
+            enqueuePostAlarmSyncCount += 1
         }
     }
 
@@ -222,26 +248,54 @@ class AlarmRefreshReceiverTest {
     }
 
     @Test
-    fun preAlarm_maintainsPeriodicAlarmAndExecutesWithAlarmPreTrigger() {
-        val actions = FakeReceiverActions { RefreshOutcome.Success(null) }
-        var finished = false
+    fun postAlarmDisplay_updatesWidgetsWithoutResettingPeriodicAlarmAndEnqueuesDelayedSync() {
+        val nextWhenMs = 9_999_000L
+        val actions = FakeReceiverActions(nextWidgetAlarmMs = nextWhenMs)
+        var asyncCalled = false
 
         AlarmRefreshReceiver.handleIntent(
-            action = AlarmRefreshScheduler.ACTION_ALARM_PRE_ALARM_REFRESH,
+            action = AlarmRefreshScheduler.ACTION_ALARM_POST_ALARM_DISPLAY,
             forceRefreshExtra = false,
             actions = actions,
-            runAsync = { block ->
-                try {
-                    block()
-                } finally {
-                    finished = true
-                }
+            runAsync = {
+                asyncCalled = true
+                it()
             }
         )
 
-        assertTrue(finished)
-        assertEquals(1, actions.schedulePeriodicAlarmCount)
-        assertEquals(listOf(Triple(AlarmRefreshExecutor.TRIGGER_ALARM_PRE, false, true)), actions.executeCalls)
+        assertFalse(asyncCalled)
+        assertEquals(0, actions.schedulePeriodicAlarmCount)
+        assertTrue(actions.executeCalls.isEmpty())
+        assertEquals(1, actions.updateWidgetsOnlyCount)
+        assertEquals(listOf(nextWhenMs), actions.scheduledPostAlarmTimes)
+        assertEquals(0, actions.cancelPostAlarmCount)
+        assertEquals(1, actions.enqueuePostAlarmSyncCount)
+        assertEquals(
+            listOf(
+                "updateWidgetsOnly",
+                "schedulePostAlarmDisplay:$nextWhenMs",
+                "enqueuePostAlarmSync"
+            ),
+            actions.callLog
+        )
+    }
+
+    @Test
+    fun postAlarmDisplay_cancelsNextPostAlarmWhenNoFutureAlarmInCache() {
+        val actions = FakeReceiverActions(nextWidgetAlarmMs = null)
+
+        AlarmRefreshReceiver.handleIntent(
+            action = AlarmRefreshScheduler.ACTION_ALARM_POST_ALARM_DISPLAY,
+            forceRefreshExtra = false,
+            actions = actions,
+            runAsync = { it() }
+        )
+
+        assertEquals(0, actions.schedulePeriodicAlarmCount)
+        assertEquals(1, actions.updateWidgetsOnlyCount)
+        assertTrue(actions.scheduledPostAlarmTimes.isEmpty())
+        assertEquals(1, actions.cancelPostAlarmCount)
+        assertEquals(1, actions.enqueuePostAlarmSyncCount)
     }
 
     @Test
@@ -265,13 +319,13 @@ class AlarmRefreshReceiverTest {
     }
 
     @Test
-    fun executor_recordsSuccessAndSchedulesPreAlarmWhenFutureAlarmExists() {
+    fun executor_recordsSuccessAndSchedulesPostAlarmDisplayWhenFutureAlarmExists() {
         val store = FakeHistoryStore()
         val nowMs = 1_000_000L
         val nextWhenMs = nowMs + 10L * 60L * 1000L
         var widgetUpdates = 0
-        var scheduledPreAlarmAt: Long? = null
-        var canceledPreAlarm = false
+        var scheduledPostAlarmAt: Long? = null
+        var canceledPostAlarm = false
 
         val summary = JSONObject().apply {
             put("hasAlarm", true)
@@ -299,8 +353,8 @@ class AlarmRefreshReceiverTest {
             },
             historyStore = store,
             updateWidgets = { widgetUpdates += 1 },
-            schedulePreAlarm = { scheduledPreAlarmAt = it },
-            cancelPreAlarm = { canceledPreAlarm = true },
+            schedulePostAlarmDisplay = { scheduledPostAlarmAt = it },
+            cancelPostAlarmDisplay = { canceledPostAlarm = true },
             nowProvider = { nowMs }
         )
 
@@ -310,8 +364,8 @@ class AlarmRefreshReceiverTest {
         assertEquals("", store.lastError)
         assertFalse(store.authExpired)
         assertEquals(1, widgetUpdates)
-        assertEquals(nextWhenMs, scheduledPreAlarmAt)
-        assertFalse(canceledPreAlarm)
+        assertEquals(nextWhenMs, scheduledPostAlarmAt)
+        assertFalse(canceledPostAlarm)
     }
 
     @Test
@@ -326,8 +380,8 @@ class AlarmRefreshReceiverTest {
             fetchAndDrain = { throw AlexaAuthException("Unauthorized", 401) },
             historyStore = store,
             updateWidgets = { widgetUpdates += 1 },
-            schedulePreAlarm = {},
-            cancelPreAlarm = {},
+            schedulePostAlarmDisplay = {},
+            cancelPostAlarmDisplay = {},
             nowProvider = { 5_000L }
         )
 
@@ -348,8 +402,8 @@ class AlarmRefreshReceiverTest {
             fetchAndDrain = { error("Should not be called") },
             historyStore = store,
             updateWidgets = {},
-            schedulePreAlarm = {},
-            cancelPreAlarm = {},
+            schedulePostAlarmDisplay = {},
+            cancelPostAlarmDisplay = {},
             nowProvider = { 5_000L }
         )
 
@@ -370,8 +424,8 @@ class AlarmRefreshReceiverTest {
             fetchAndDrain = { throw ex },
             historyStore = store,
             updateWidgets = {},
-            schedulePreAlarm = {},
-            cancelPreAlarm = {},
+            schedulePostAlarmDisplay = {},
+            cancelPostAlarmDisplay = {},
             nowProvider = { 5_000L }
         )
 

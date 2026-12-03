@@ -13,6 +13,10 @@ internal interface ReceiverActions {
     fun enqueueImmediateRefresh(forceRefresh: Boolean)
     fun executeRefresh(trigger: String, forceRefresh: Boolean, useShortTimeout: Boolean): RefreshOutcome
     fun markFallbackWorker()
+    fun updateWidgetsOnly(): Long?
+    fun schedulePostAlarmDisplay(alarmTimeMs: Long)
+    fun cancelPostAlarmDisplay()
+    fun enqueuePostAlarmSync()
 }
 
 class AlarmRefreshReceiver : BroadcastReceiver() {
@@ -50,6 +54,22 @@ class AlarmRefreshReceiver : BroadcastReceiver() {
 
             override fun markFallbackWorker() {
                 AlarmRefreshExecutor.markFallbackWorker(appContext)
+            }
+
+            override fun updateWidgetsOnly(): Long? {
+                return AlarmWidgetProvider.updateAllWidgetsAndResolveNextWhenMs(appContext)
+            }
+
+            override fun schedulePostAlarmDisplay(alarmTimeMs: Long) {
+                AlarmRefreshScheduler.schedulePostAlarmDisplay(appContext, alarmTimeMs)
+            }
+
+            override fun cancelPostAlarmDisplay() {
+                AlarmRefreshScheduler.cancelPostAlarmDisplay(appContext)
+            }
+
+            override fun enqueuePostAlarmSync() {
+                AlarmRefreshScheduler.enqueuePostAlarmSync(appContext)
             }
         }
 
@@ -109,11 +129,14 @@ class AlarmRefreshReceiver : BroadcastReceiver() {
                         executeDirectRefresh(AlarmRefreshExecutor.TRIGGER_ALARM_PERIODIC, actions)
                     }
                 }
-                AlarmRefreshScheduler.ACTION_ALARM_PRE_ALARM_REFRESH -> {
-                    actions.schedulePeriodicAlarm()
-                    runAsync {
-                        executeDirectRefresh(AlarmRefreshExecutor.TRIGGER_ALARM_PRE, actions)
+                AlarmRefreshScheduler.ACTION_ALARM_POST_ALARM_DISPLAY -> {
+                    val nextWhenMs = actions.updateWidgetsOnly()
+                    if (nextWhenMs != null) {
+                        actions.schedulePostAlarmDisplay(nextWhenMs)
+                    } else {
+                        actions.cancelPostAlarmDisplay()
                     }
+                    actions.enqueuePostAlarmSync()
                 }
                 ACTION_DEBUG_REFRESH -> {
                     safeLogInfo(TAG, "Received ACTION_DEBUG_REFRESH (forceRefresh=$forceRefreshExtra)")

@@ -150,16 +150,31 @@ class AlarmRefreshSchedulerTest {
     }
 
     @Test
-    fun computePreAlarmDelayMs_subtractsFiveMinutesAndClampsToMinDelay() {
+    fun computePostAlarmDisplayDelayMs_addsFiveSecondsAndClampsToMinDelay() {
         val nowMs = 1_000_000L
         val futureAlarmMs = nowMs + 10L * 60L * 1000L
-        assertEquals(5L * 60L * 1000L, AlarmRefreshScheduler.computePreAlarmDelayMs(futureAlarmMs, nowMs))
-
-        val imminentAlarmMs = nowMs + 60_000L
         assertEquals(
-            AlarmRefreshScheduler.MIN_PRE_ALARM_DELAY_MS,
-            AlarmRefreshScheduler.computePreAlarmDelayMs(imminentAlarmMs, nowMs)
+            10L * 60L * 1000L + AlarmRefreshScheduler.POST_ALARM_DISPLAY_DELAY_MS,
+            AlarmRefreshScheduler.computePostAlarmDisplayDelayMs(futureAlarmMs, nowMs)
         )
+
+        val pastAlarmMs = nowMs - 60_000L
+        assertEquals(
+            AlarmRefreshScheduler.MIN_POST_ALARM_DELAY_MS,
+            AlarmRefreshScheduler.computePostAlarmDisplayDelayMs(pastAlarmMs, nowMs)
+        )
+    }
+
+    @Test
+    fun buildPostAlarmSyncWorkRequest_setsSixtySecondDelayNonExpeditedAndNetworkConstraint() {
+        val request = AlarmRefreshScheduler.buildPostAlarmSyncWorkRequest()
+        val workSpec = request.workSpec
+
+        assertFalse(workSpec.expedited)
+        assertEquals(60_000L, workSpec.initialDelay)
+        assertEquals(BackoffPolicy.LINEAR, workSpec.backoffPolicy)
+        assertEquals(WorkRequest.MIN_BACKOFF_MILLIS, workSpec.backoffDelayDuration)
+        assertEquals(NetworkType.CONNECTED, workSpec.constraints.requiredNetworkType)
     }
 
     @Test

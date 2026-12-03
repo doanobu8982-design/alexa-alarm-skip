@@ -26,17 +26,22 @@ object AlarmRefreshScheduler {
     private const val TAG = "AlarmRefreshScheduler"
     internal const val PERIODIC_WORK_NAME = "alexa_alarm_periodic_refresh"
     private const val IMMEDIATE_WORK_NAME = "alexa_alarm_immediate_refresh"
-    private const val PRE_TRIGGER_WORK_NAME = "alexa_alarm_pre_trigger"
+    private const val LEGACY_PRE_TRIGGER_WORK_NAME = "alexa_alarm_pre_trigger"
+    internal const val POST_ALARM_SYNC_WORK_NAME = "alexa_alarm_post_sync"
     internal const val UNIQUE_DEFERRED_FALLBACK_WORK_NAME = "alexa_alarm_deferred_fallback"
     internal const val DEFERRED_FALLBACK_DELAY_SECONDS = 5L
+    internal const val POST_ALARM_SYNC_DELAY_SECONDS = 60L
 
     const val ACTION_ALARM_PERIODIC_REFRESH = "jp.personal.alexaalarmskips.ACTION_ALARM_PERIODIC_REFRESH"
-    const val ACTION_ALARM_PRE_ALARM_REFRESH = "jp.personal.alexaalarmskips.ACTION_ALARM_PRE_ALARM_REFRESH"
+    const val ACTION_ALARM_POST_ALARM_DISPLAY = "jp.personal.alexaalarmskips.ACTION_ALARM_POST_ALARM_DISPLAY"
+    private const val LEGACY_ACTION_ALARM_PRE_ALARM_REFRESH = "jp.personal.alexaalarmskips.ACTION_ALARM_PRE_ALARM_REFRESH"
     const val PERIODIC_INTERVAL_MS = 15L * 60L * 1000L
-    const val PRE_ALARM_LEAD_MS = 5L * 60L * 1000L
-    const val MIN_PRE_ALARM_DELAY_MS = 10_000L
+    const val POST_ALARM_DISPLAY_DELAY_MS = 5_000L
+    const val MIN_POST_ALARM_DELAY_MS = 5_000L
+    const val MIN_ALARM_DELAY_MS = 10_000L
     const val REQUEST_CODE_PERIODIC_ALARM = 1001
-    const val REQUEST_CODE_PRE_ALARM = 1002
+    private const val LEGACY_REQUEST_CODE_PRE_ALARM = 1002
+    const val REQUEST_CODE_POST_ALARM_DISPLAY = 1003
 
     private fun networkConstraints(): Constraints {
         return Constraints.Builder()
@@ -61,6 +66,7 @@ object AlarmRefreshScheduler {
 
     fun ensurePeriodicWork(context: Context) {
         val appContext = context.applicationContext
+        cancelLegacyPreAlarm(appContext)
         val workManager = WorkManager.getInstance(appContext)
         ensurePeriodicWorkInternal(
             enqueuePeriodic = { name, policy, request ->
@@ -73,11 +79,14 @@ object AlarmRefreshScheduler {
     }
 
     internal fun computeAlarmDelayMs(delayMs: Long): Long {
-        return delayMs.coerceAtLeast(MIN_PRE_ALARM_DELAY_MS)
+        return delayMs.coerceAtLeast(MIN_ALARM_DELAY_MS)
     }
 
-    internal fun computePreAlarmDelayMs(alarmTimeMs: Long, nowMs: Long = System.currentTimeMillis()): Long {
-        return (alarmTimeMs - PRE_ALARM_LEAD_MS - nowMs).coerceAtLeast(MIN_PRE_ALARM_DELAY_MS)
+    internal fun computePostAlarmDisplayDelayMs(
+        alarmTimeMs: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        return (alarmTimeMs + POST_ALARM_DISPLAY_DELAY_MS - nowMs).coerceAtLeast(MIN_POST_ALARM_DELAY_MS)
     }
 
     internal fun scheduleExactOrFallbackInternal(
@@ -171,40 +180,72 @@ object AlarmRefreshScheduler {
         )
     }
 
-    fun schedulePreAlarmRefresh(context: Context, alarmTimeMs: Long) {
+    fun schedulePostAlarmDisplay(context: Context, alarmTimeMs: Long) {
         val appContext = context.applicationContext
-        val delayMs = computePreAlarmDelayMs(alarmTimeMs)
-
-        val request = OneTimeWorkRequestBuilder<AlarmRefreshWorker>()
-            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
-            .setConstraints(networkConstraints())
-            .build()
-
-        WorkManager.getInstance(appContext).enqueueUniqueWork(
-            PRE_TRIGGER_WORK_NAME,
-            ExistingWorkPolicy.REPLACE,
-            request
-        )
-
+        cancelLegacyPreAlarm(appContext)
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val delayMs = computePostAlarmDisplayDelayMs(alarmTimeMs)
         val triggerAtElapsedMs = SystemClock.elapsedRealtime() + delayMs
         val pendingIntent = buildAlarmPendingIntent(
             context = appContext,
-            requestCode = REQUEST_CODE_PRE_ALARM,
-            action = ACTION_ALARM_PRE_ALARM_REFRESH,
+            requestCode = REQUEST_CODE_POST_ALARM_DISPLAY,
+            action = ACTION_ALARM_POST_ALARM_DISPLAY,
             flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         ) ?: return
         scheduleExactOrFallback(alarmManager, triggerAtElapsedMs, pendingIntent)
     }
 
-    fun cancelPreAlarm(context: Context) {
-        cancelAlarm(context.applicationContext, REQUEST_CODE_PRE_ALARM, ACTION_ALARM_PRE_ALARM_REFRESH)
+    fun cancelPostAlarmDisplay(context: Context) {
+        val appContext = context.applicationContext
+        cancelAlarm(appContext, REQUEST_CODE_POST_ALARM_DISPLAY, ACTION_ALARM_POST_ALARM_DISPLAY)
+        cancelLegacyPreAlarm(appContext)
+    }
+
+    internal fun buildPostAlarmSyncWorkRequest(
+        delaySeconds: Long = POST_ALARM_SYNC_DELAY_SECONDS
+    ): OneTimeWorkRequest {
+        return OneTimeWorkRequestBuilder<AlarmRefreshWorker>()
+            .setInitialDelay(delaySeconds, TimeUnit.SECONDS)
+            .setConstraints(networkConstraints())
+            .setBackoffCriteria(
+                BackoffPolicy.LINEAR,
+                WorkRequest.MIN_BACKOFF_MILLIS,
+                TimeUnit.MILLISECONDS
+            )
+            .build()
+    }
+
+    fun enqueuePostAlarmSync(
+        context: Context,
+        delaySeconds: Long = POST_ALARM_SYNC_DELAY_SECONDS
+    ) {
+        val request = buildPostAlarmSyncWorkRequest(delaySeconds)
+        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+            POST_ALARM_SYNC_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            request
+        )
+    }
+
+    fun cancelPostAlarmSync(context: Context) {
+        WorkManager.getInstance(context.applicationContext)
+            .cancelUniqueWork(POST_ALARM_SYNC_WORK_NAME)
+    }
+
+    private fun cancelLegacyPreAlarm(context: Context) {
+        cancelAlarm(context, LEGACY_REQUEST_CODE_PRE_ALARM, LEGACY_ACTION_ALARM_PRE_ALARM_REFRESH)
+        try {
+            WorkManager.getInstance(context).cancelUniqueWork(LEGACY_PRE_TRIGGER_WORK_NAME)
+        } catch (_: Exception) {
+            // Ignore when WorkManager is not initialized in unit tests
+        }
     }
 
     fun cancelAllAlarms(context: Context) {
         val appContext = context.applicationContext
         cancelAlarm(appContext, REQUEST_CODE_PERIODIC_ALARM, ACTION_ALARM_PERIODIC_REFRESH)
-        cancelAlarm(appContext, REQUEST_CODE_PRE_ALARM, ACTION_ALARM_PRE_ALARM_REFRESH)
+        cancelPostAlarmDisplay(appContext)
+        cancelPostAlarmSync(appContext)
     }
 
     private fun cancelAlarm(context: Context, requestCode: Int, action: String) {

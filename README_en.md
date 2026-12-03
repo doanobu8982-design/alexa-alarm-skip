@@ -14,11 +14,11 @@ A personal utility (Windows Desktop App / Android App / CLI) that lets you skip 
 ## Key Features
 
 - **All Echo Devices**: View and manage alarms across all Echo devices linked to your account.
-- **24-Hour Timeline**: Inspect alarms scheduled to ring within the next 24 hours in chronological order.
-- **One-Tap Next-Occurrence Skip / Restore**: Skip or restore only the next alarm occurrence without breaking the recurring rule.
-- **Cloud Differential Sync**: Synchronizes skipped and active states based on Alexa cloud state.
-- **Windows Standalone Desktop App**: `.NET 10` WinForms + WebView2 host window with dark mode, window position persistence, single-instance guard, and stable long-running / sleep-resume behavior. Diagnostic logs are written to `%LOCALAPPDATA%\AlexaAlarmSkip\logs\app.log` (with sensitive data redacted and 1 MB rotation).
-- **Android App & Home Screen Widgets**: Capacitor + embedded Node.js Android app with `1×1` and `2×1` home screen widgets. Uses an `AlarmManager` + `goAsync()` direct-refresh hybrid (with `WorkManager` fallback) to keep 15-minute periodic and 5-minute pre-alarm background updates reliable even after the app is swiped away.
+- **24-Hour Timeline**: Inspect alarms scheduled to ring within the next 24 hours in chronological order, excluding skipped alarms beyond the 24-hour window.
+- **One-Tap Next-Occurrence Skip / Restore**: Skip or restore only the next alarm occurrence without breaking the recurring rule. A server-side serial queue guarantees completion even under rapid consecutive operations.
+- **Immediate Post-Trigger Removal & Cloud Sync**: Immediately removes elapsed alarms from the list and re-syncs with the Alexa cloud +20 seconds later to keep states accurate.
+- **Windows Standalone Desktop App**: `.NET 10` WinForms + WebView2 host window with dark mode, window position persistence, single-instance guard, removal of unnecessary startup focus rings, and stable long-running / sleep-resume behavior. Diagnostic logs are written to `%LOCALAPPDATA%\AlexaAlarmSkip\logs\app.log` (with sensitive data redacted and 1 MB rotation).
+- **Android App & Home Screen Widgets**: Capacitor + embedded Node.js Android app with `1×1` and `2×1` home screen widgets. Uses an `AlarmManager` + `goAsync()` direct-refresh hybrid (with `WorkManager` fallback), plus +5s post-trigger immediate widget switching, +60s delayed API sync, and cached next-alarm promotion (without a 1-minute grace delay) to keep updates reliable even after swiping the app away.
 
 ## Windows PC Setup
 
@@ -79,9 +79,12 @@ sha256sum -c checksums.txt
 
 This project's source code is licensed under the [MIT License](LICENSE).
 
+For third-party library and asset licenses, please refer to [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
 ## Third-Party Credits
 
-The SVG icons used in the UI are provided under the following open-source licenses:
+The third-party components and SVG icons used in the UI are provided under the following open-source licenses:
 
+- **`@capgo/capacitor-inappbrowser`**: [Capgo InAppBrowser](https://github.com/Cap-go/capacitor-inappbrowser) (MPL-2.0)
 - **`www/assets/spinner-90-ring.svg`**: [SVG Spinners](https://github.com/n3r4zzurr0/svg-spinners) (MIT License)
 - **UI Line Icons**: [Lucide Icons](https://lucide.dev/) (ISC License)

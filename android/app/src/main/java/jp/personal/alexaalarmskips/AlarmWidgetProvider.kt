@@ -31,6 +31,14 @@ internal data class WideDisplayTexts(
     val subText: String = ""
 )
 
+internal data class ResolvedWidgetAlarm(
+    val timeText: String,
+    val dayBadge: String,
+    val label: String,
+    val remainingCount: Int,
+    val whenMs: Long
+)
+
 class AlarmWidgetProvider : AppWidgetProvider() {
 
     override fun onEnabled(context: Context) {
@@ -72,7 +80,6 @@ class AlarmWidgetProvider : AppWidgetProvider() {
         const val KEY_LAST_BG_UPDATED_MS = "last_bg_updated_ms"
         const val KEY_AUTH_EXPIRED = "auth_expired"
         const val KEY_PENDING_MUTATIONS_JSON = "pending_mutations_json"
-        private const val PAST_GRACE_MS = 60_000L
 
         internal const val COMPACT_MIN_WIDTH_DP = 40f
         internal const val COMPACT_MIN_HEIGHT_DP = 40f
@@ -156,13 +163,62 @@ class AlarmWidgetProvider : AppWidgetProvider() {
             )
         }
 
+        internal fun resolveEffectiveDisplayAlarm(
+            summary: JSONObject?,
+            alarmsPayload: JSONObject?,
+            nowMs: Long = System.currentTimeMillis()
+        ): ResolvedWidgetAlarm? {
+            if (summary != null && summary.optBoolean("hasAlarm", false)) {
+                val nextAlarm = summary.optJSONObject("nextAlarm")
+                val whenMs = nextAlarm?.optLong("whenMs", 0L) ?: 0L
+                if (nextAlarm != null && whenMs > nowMs) {
+                    return ResolvedWidgetAlarm(
+                        timeText = sanitizeDisplayText(nextAlarm.optString("timeText", "")),
+                        dayBadge = sanitizeDisplayText(nextAlarm.optString("dayBadge", "")),
+                        label = sanitizeDisplayText(nextAlarm.optString("label", "")),
+                        remainingCount = summary.optInt("remainingCount", 0).coerceAtLeast(0),
+                        whenMs = whenMs
+                    )
+                }
+            }
+
+            val active = alarmsPayload?.optJSONArray("active") ?: return null
+            val futureAlarms = mutableListOf<Pair<Long, JSONObject>>()
+            for (i in 0 until active.length()) {
+                val item = active.optJSONObject(i) ?: continue
+                val whenMs = item.optLong("whenMs", 0L)
+                if (whenMs > nowMs) {
+                    futureAlarms.add(Pair(whenMs, item))
+                }
+            }
+            if (futureAlarms.isEmpty()) return null
+            futureAlarms.sortBy { it.first }
+            val (nextWhenMs, nextItem) = futureAlarms.first()
+            return ResolvedWidgetAlarm(
+                timeText = sanitizeDisplayText(nextItem.optString("timeText", "")),
+                dayBadge = sanitizeDisplayText(nextItem.optString("dayBadge", "")),
+                label = sanitizeDisplayText(nextItem.optString("label", "")),
+                remainingCount = (futureAlarms.size - 1).coerceAtLeast(0),
+                whenMs = nextWhenMs
+            )
+        }
+
         fun updateAllWidgets(context: Context) {
+            updateAllWidgetsAndResolveNextWhenMs(context)
+        }
+
+        fun updateAllWidgetsAndResolveNextWhenMs(context: Context): Long? {
             val manager = AppWidgetManager.getInstance(context)
             val component = ComponentName(context, AlarmWidgetProvider::class.java)
             val ids = manager.getAppWidgetIds(component)
+            val authExpired = isAuthExpired(context)
+            val summary = parseJsonPref(context, KEY_WIDGET_SUMMARY_JSON)
+            val payload = parseJsonPref(context, KEY_CACHED_ALARMS_PAYLOAD_JSON)
+            val effective = if (authExpired) null else resolveEffectiveDisplayAlarm(summary, payload)
             for (appWidgetId in ids) {
-                updateSingleWidget(context, manager, appWidgetId)
+                updateSingleWidget(context, manager, appWidgetId, authExpired, effective)
             }
+            return effective?.whenMs
         }
 
         private fun createLaunchPendingIntent(context: Context): PendingIntent {
@@ -177,9 +233,9 @@ class AlarmWidgetProvider : AppWidgetProvider() {
             )
         }
 
-        private fun parseSummary(context: Context): JSONObject? {
+        private fun parseJsonPref(context: Context, key: String): JSONObject? {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val raw = prefs.getString(KEY_WIDGET_SUMMARY_JSON, null) ?: return null
+            val raw = prefs.getString(key, null) ?: return null
             return try {
                 JSONObject(raw)
             } catch (_: Exception) {
@@ -192,19 +248,17 @@ class AlarmWidgetProvider : AppWidgetProvider() {
             return prefs.getBoolean(KEY_AUTH_EXPIRED, false)
         }
 
-        private fun buildRemoteViews(context: Context): Pair<RemoteViews, RemoteViews> {
-            val authExpired = isAuthExpired(context)
-            val summary = parseSummary(context)
-            val hasAlarmFlag = summary?.optBoolean("hasAlarm", false) == true
-            val nextAlarm = summary?.optJSONObject("nextAlarm")
-            val whenMs = nextAlarm?.optLong("whenMs", 0L) ?: 0L
-            val nowMs = System.currentTimeMillis()
-            val isValidAlarm = !authExpired && hasAlarmFlag && nextAlarm != null && whenMs >= (nowMs - PAST_GRACE_MS)
+        private fun buildRemoteViews(
+            context: Context,
+            authExpired: Boolean,
+            effective: ResolvedWidgetAlarm?
+        ): Pair<RemoteViews, RemoteViews> {
+            val isValidAlarm = !authExpired && effective != null
 
-            val rawTimeText = nextAlarm?.let { sanitizeDisplayText(it.optString("timeText", "")) } ?: ""
-            val rawDayBadge = nextAlarm?.let { sanitizeDisplayText(it.optString("dayBadge", "")) } ?: ""
-            val rawLabel = nextAlarm?.let { sanitizeDisplayText(it.optString("label", "")) } ?: ""
-            val remainingCount = summary?.optInt("remainingCount", 0) ?: 0
+            val rawTimeText = effective?.timeText ?: ""
+            val rawDayBadge = effective?.dayBadge ?: ""
+            val rawLabel = effective?.label ?: ""
+            val remainingCount = effective?.remainingCount ?: 0
 
             val views1x1 = RemoteViews(context.packageName, R.layout.widget_alarm_1x1)
             val views2x1 = RemoteViews(context.packageName, R.layout.widget_alarm_2x1)
@@ -270,9 +324,18 @@ class AlarmWidgetProvider : AppWidgetProvider() {
         private fun updateSingleWidget(
             context: Context,
             appWidgetManager: AppWidgetManager,
-            appWidgetId: Int
+            appWidgetId: Int,
+            authExpired: Boolean = isAuthExpired(context),
+            effective: ResolvedWidgetAlarm? = if (authExpired) {
+                null
+            } else {
+                resolveEffectiveDisplayAlarm(
+                    parseJsonPref(context, KEY_WIDGET_SUMMARY_JSON),
+                    parseJsonPref(context, KEY_CACHED_ALARMS_PAYLOAD_JSON)
+                )
+            }
         ) {
-            val (views1x1, views2x1) = buildRemoteViews(context)
+            val (views1x1, views2x1) = buildRemoteViews(context, authExpired, effective)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val sizeMapping = mapOf(
                     SizeF(COMPACT_MIN_WIDTH_DP, COMPACT_MIN_HEIGHT_DP) to views1x1,

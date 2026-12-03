@@ -107,6 +107,19 @@ class AlexaDirectClientTest {
                     put("scheduledTime", "2026-11-16T09:00:00.000+09:00")
                 })
             })
+            // 6. Skipped weekly Thursday alarm (>24h away from Monday) -> excluded from skipped & active
+            put(JSONObject().apply {
+                put("notificationIndex", "alarm-skipped-over24h")
+                put("deviceSerialNumber", "DEV_001")
+                put("type", "Alarm")
+                put("status", "ON")
+                put("recurringPattern", "XXXX-WXX-4")
+                put("originalDate", "2026-11-26")
+                put("originalTime", "08:00:00.000")
+                put("trigger", JSONObject().apply {
+                    put("scheduledTime", "2026-11-26T08:00:00.000+09:00")
+                })
+            })
         }
 
         val (payload, summary) = client.classifyAndBuildPayload(notifications, devices, nowMs)

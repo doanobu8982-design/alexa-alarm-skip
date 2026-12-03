@@ -57,6 +57,7 @@ function readJsonBody(req) {
 }
 
 function sendJson(res, statusCode, data) {
+  if (!res || res.headersSent || res.writableEnded || res.destroyed) return;
   res.writeHead(statusCode, {
     ...CORS_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
@@ -71,16 +72,23 @@ function createMobileServer(options = {}) {
     cookieFile: options.cookieFile,
   });
   const alarmService = options.alarmService || createAlarmService(authManager);
+  let serverMutationQueue = Promise.resolve();
+
+  function enqueueServerMutation(fn) {
+    const next = serverMutationQueue.then(fn, fn);
+    serverMutationQueue = next.catch(() => {});
+    return next;
+  }
 
   async function runApiRoute(res, handler) {
     try {
       const data = await handler();
-      if (!res.headersSent) {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
         sendJson(res, 200, data);
       }
     } catch (err) {
       console.error('[MobileAPI Error]', err && err.stack ? err.stack : err);
-      if (!res.headersSent) {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
         if (isAuthError(err)) {
           try {
             await authManager.startProxyLogin({ notify: false });
@@ -158,7 +166,7 @@ function createMobileServer(options = {}) {
       if (reqPath === '/api/alarms/skip' && req.method === 'POST') {
         runApiRoute(res, async () => {
           const body = await readJsonBody(req);
-          const result = await alarmService.skipAlarm(body);
+          const result = await enqueueServerMutation(() => alarmService.skipAlarm(body));
           return {
             ...result,
             widgetSummary: buildWidgetSummary(result),
@@ -170,7 +178,7 @@ function createMobileServer(options = {}) {
       if (reqPath === '/api/alarms/restore' && req.method === 'POST') {
         runApiRoute(res, async () => {
           const body = await readJsonBody(req);
-          const result = await alarmService.restoreAlarm(body);
+          const result = await enqueueServerMutation(() => alarmService.restoreAlarm(body));
           return {
             ...result,
             widgetSummary: buildWidgetSummary(result),

@@ -47,8 +47,6 @@ internal interface RefreshHistoryStore {
 object AlarmRefreshExecutor {
     private const val TAG = "AlarmRefreshExecutor"
     private const val COOKIE_FILE_NAME = "alexa-cookie.json"
-    private const val PRE_ALARM_OFFSET_MS = 5L * 60L * 1000L
-    private const val MIN_PRE_ALARM_LEAD_MS = 30_000L
     private const val MAX_ERROR_MESSAGE_LEN = 120
 
     const val KEY_LAST_BG_TRIGGER = "last_bg_trigger"
@@ -57,7 +55,6 @@ object AlarmRefreshExecutor {
     const val KEY_LAST_BG_ERROR = "last_bg_error"
 
     const val TRIGGER_ALARM_PERIODIC = "alarm_periodic"
-    const val TRIGGER_ALARM_PRE = "alarm_pre"
     const val TRIGGER_WORKER = "worker"
     const val TRIGGER_DEBUG = "debug"
 
@@ -127,11 +124,11 @@ object AlarmRefreshExecutor {
             },
             historyStore = store,
             updateWidgets = { AlarmWidgetProvider.updateAllWidgets(appContext) },
-            schedulePreAlarm = { whenMs ->
-                AlarmRefreshScheduler.schedulePreAlarmRefresh(appContext, whenMs)
+            schedulePostAlarmDisplay = { whenMs ->
+                AlarmRefreshScheduler.schedulePostAlarmDisplay(appContext, whenMs)
             },
-            cancelPreAlarm = {
-                AlarmRefreshScheduler.cancelPreAlarm(appContext)
+            cancelPostAlarmDisplay = {
+                AlarmRefreshScheduler.cancelPostAlarmDisplay(appContext)
             }
         )
     }
@@ -143,8 +140,8 @@ object AlarmRefreshExecutor {
         fetchAndDrain: (File) -> FetchResult,
         historyStore: RefreshHistoryStore,
         updateWidgets: () -> Unit,
-        schedulePreAlarm: (Long) -> Unit,
-        cancelPreAlarm: () -> Unit,
+        schedulePostAlarmDisplay: (Long) -> Unit,
+        cancelPostAlarmDisplay: () -> Unit,
         nowProvider: () -> Long = { System.currentTimeMillis() }
     ): RefreshOutcome {
         val attemptMs = nowProvider()
@@ -173,11 +170,10 @@ object AlarmRefreshExecutor {
 
             val nextAlarm = result.widgetSummaryJson.optJSONObject("nextAlarm")
             val whenMs = nextAlarm?.optLong("whenMs", 0L) ?: 0L
-            val preAlarmTriggerMs = whenMs - PRE_ALARM_OFFSET_MS
-            if (whenMs > 0L && preAlarmTriggerMs > nowMs + MIN_PRE_ALARM_LEAD_MS) {
-                schedulePreAlarm(whenMs)
+            if (whenMs > nowMs) {
+                schedulePostAlarmDisplay(whenMs)
             } else {
-                cancelPreAlarm()
+                cancelPostAlarmDisplay()
             }
 
             safeLogInfo(

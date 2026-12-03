@@ -53,7 +53,6 @@ function serializeAlarm(n, deviceMap, whenMs, nowMs, options = {}) {
 }
 
 function classifyNotifications(notifications, deviceMap = {}, nowMs = Date.now()) {
-  const minMs = nowMs - PAST_GRACE_MS;
   const maxMs = nowMs + WINDOW_MS;
   const activeItems = [];
   const skippedItems = [];
@@ -67,11 +66,13 @@ function classifyNotifications(notifications, deviceMap = {}, nowMs = Date.now()
     const expectedNextMs = computeExpectedNextMs(n, nowMs);
     const isSkipped = Boolean(expectedNextMs && scheduledMs > expectedNextMs + PAST_GRACE_MS);
     if (isSkipped) {
-      skippedItems.push({ n, whenMs: expectedNextMs, scheduledMs });
+      if (expectedNextMs > nowMs && expectedNextMs <= maxMs) {
+        skippedItems.push({ n, whenMs: expectedNextMs, scheduledMs });
+      }
       continue;
     }
 
-    if (scheduledMs > minMs && scheduledMs <= maxMs) {
+    if (scheduledMs > nowMs && scheduledMs <= maxMs) {
       activeItems.push({ n, whenMs: scheduledMs, scheduledMs });
     }
   }

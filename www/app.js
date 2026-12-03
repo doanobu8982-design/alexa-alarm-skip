@@ -1,5 +1,8 @@
 (function () {
   var AUTO_REFRESH_INTERVAL_MS = 60000;
+  var POST_ALARM_LOCAL_PRUNE_DELAY_MS = 1000;
+  var POST_ALARM_CLOUD_SYNC_DELAY_MS = 20000;
+  var MIN_SYNC_GAP_MS = 5000;
   var state = {
     apiBaseUrl: '',
     activeTab: 'active',
@@ -18,6 +21,9 @@
     loginUrl: null,
     authPollTimer: null,
     autoRefreshTimer: null,
+    nextAlarmPruneTimer: null,
+    postAlarmSyncTimer: null,
+    lastAlarmsLoadedAtMs: 0,
     browserOpened: false
   };
   var mutationQueue = Promise.resolve();
@@ -469,6 +475,80 @@
     }
   }
 
+  function clearNextAlarmPruneTimer() {
+    if (state.nextAlarmPruneTimer && typeof clearTimeout === 'function') {
+      clearTimeout(state.nextAlarmPruneTimer);
+    }
+    state.nextAlarmPruneTimer = null;
+  }
+
+  function clearPostAlarmSyncTimer() {
+    if (state.postAlarmSyncTimer && typeof clearTimeout === 'function') {
+      clearTimeout(state.postAlarmSyncTimer);
+    }
+    state.postAlarmSyncTimer = null;
+  }
+
+  function pruneExpiredActiveAlarms(nowMs) {
+    var currentMs = typeof nowMs === 'number' ? nowMs : Date.now();
+    if (!Array.isArray(state.active)) return false;
+    var nextActive = state.active.filter(function (item) {
+      return Number(item && item.whenMs) > currentMs;
+    });
+    if (nextActive.length === state.active.length) return false;
+    state.active = nextActive;
+    return true;
+  }
+
+  function schedulePostAlarmCloudSync(baseAlarmWhenMs) {
+    clearPostAlarmSyncTimer();
+    if (document.visibilityState === 'hidden') return;
+    if (typeof setTimeout !== 'function') return;
+    var delayMs = Math.max(1000, (baseAlarmWhenMs + POST_ALARM_CLOUD_SYNC_DELAY_MS) - Date.now());
+    state.postAlarmSyncTimer = setTimeout(function () {
+      state.postAlarmSyncTimer = null;
+      if (document.visibilityState === 'hidden' || !state.apiBaseUrl || isBusyForAutoRefresh()) return;
+      if (Date.now() - state.lastAlarmsLoadedAtMs < MIN_SYNC_GAP_MS) {
+        startAutoRefresh();
+        return;
+      }
+      startAutoRefresh();
+      loadAlarms({ silent: true });
+    }, delayMs);
+  }
+
+  function scheduleNextAlarmTransition() {
+    clearNextAlarmPruneTimer();
+    if (document.visibilityState === 'hidden') return;
+    if (typeof setTimeout !== 'function') return;
+    if (!Array.isArray(state.active) || state.active.length === 0) return;
+
+    var nearestWhenMs = null;
+    for (var i = 0; i < state.active.length; i += 1) {
+      var item = state.active[i];
+      var whenMs = Number(item && item.whenMs);
+      if (!Number.isFinite(whenMs)) continue;
+      if (nearestWhenMs === null || whenMs < nearestWhenMs) {
+        nearestWhenMs = whenMs;
+      }
+    }
+    if (nearestWhenMs === null) return;
+
+    var targetMs = nearestWhenMs + POST_ALARM_LOCAL_PRUNE_DELAY_MS;
+    var delayMs = Math.max(50, targetMs - Date.now());
+    state.nextAlarmPruneTimer = setTimeout(function () {
+      state.nextAlarmPruneTimer = null;
+      var removed = pruneExpiredActiveAlarms(Date.now());
+      if (removed) {
+        render();
+        syncOptimisticWidgetState();
+      }
+      startAutoRefresh();
+      schedulePostAlarmCloudSync(nearestWhenMs);
+      scheduleNextAlarmTransition();
+    }, delayMs);
+  }
+
   function startAutoRefresh() {
     stopAutoRefresh();
     if (document.visibilityState === 'hidden') return;
@@ -485,6 +565,9 @@
     if (manual && Object.keys(state.pendingSkips).length === 0) {
       state.todayGroupMeta = null;
     }
+    if (manual) {
+      startAutoRefresh();
+    }
     state.loading = true;
     render();
     if (!silent) {
@@ -496,7 +579,12 @@
       stopAuthPolling();
       state.needsLogin = false;
       state.loginUrl = null;
+      state.lastAlarmsLoadedAtMs = Date.now();
       applyPayload(data);
+      if (manual) {
+        startAutoRefresh();
+      }
+      scheduleNextAlarmTransition();
       setStatus('最新の一覧を表示しています', false);
     } catch (e) {
       if (e && e.needsLogin === true) {
@@ -515,7 +603,9 @@
     if (state.pendingCount !== 0) return;
     try {
       var latest = await requestJson('/api/alarms');
+      state.lastAlarmsLoadedAtMs = Date.now();
       applyPayload(latest);
+      scheduleNextAlarmTransition();
     } catch {}
   }
 
@@ -544,6 +634,7 @@
     state.pendingCount += 1;
     render();
     syncOptimisticWidgetState();
+    scheduleNextAlarmTransition();
     setStatus(target.timeText + ' (' + target.deviceName + ') をスキップ中...', false);
 
     var nativeJob = buildNativeMutationJob('skip', target);
@@ -564,8 +655,10 @@
         await completeNativeMutation(nativeJob.opId);
         delete state.pendingSkips[target.id];
         state.pendingCount = Math.max(0, state.pendingCount - 1);
+        state.lastAlarmsLoadedAtMs = Date.now();
         applyPayload(data);
         render();
+        scheduleNextAlarmTransition();
         if (state.pendingCount === 0 && !state.hadMutationError) {
           setStatus(target.timeText + ' の次回分をスキップしました', false);
         }
@@ -610,6 +703,7 @@
     state.pendingCount += targets.length;
     render();
     syncOptimisticWidgetState();
+    scheduleNextAlarmTransition();
 
     if (targets.length === 1) {
       setStatus(targets[0].timeText + ' (' + targets[0].deviceName + ') を元に戻しています...', false);
@@ -637,8 +731,10 @@
           await completeNativeMutation(nativeJob.opId);
           delete state.pendingRestores[target.id];
           state.pendingCount = Math.max(0, state.pendingCount - 1);
+          state.lastAlarmsLoadedAtMs = Date.now();
           applyPayload(data);
           render();
+          scheduleNextAlarmTransition();
           if (state.pendingCount === 0 && !state.hadMutationError) {
             setStatus(doneMessage, false);
           }
@@ -801,10 +897,17 @@
       document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'hidden') {
           stopAutoRefresh();
+          clearNextAlarmPruneTimer();
+          clearPostAlarmSyncTimer();
           return;
         }
         if (document.visibilityState === 'visible') {
+          if (pruneExpiredActiveAlarms(Date.now())) {
+            render();
+            syncOptimisticWidgetState();
+          }
           startAutoRefresh();
+          scheduleNextAlarmTransition();
           if (state.apiBaseUrl && !isBusyForAutoRefresh()) {
             loadAlarms({ silent: true });
           }
@@ -817,9 +920,16 @@
       appPlugin.addListener('appStateChange', function (appState) {
         if (!appState || !appState.isActive) {
           stopAutoRefresh();
+          clearNextAlarmPruneTimer();
+          clearPostAlarmSyncTimer();
           return;
         }
+        if (pruneExpiredActiveAlarms(Date.now())) {
+          render();
+          syncOptimisticWidgetState();
+        }
         startAutoRefresh();
+        scheduleNextAlarmTransition();
         if (state.apiBaseUrl && !isBusyForAutoRefresh()) {
           loadAlarms({ silent: true });
         }

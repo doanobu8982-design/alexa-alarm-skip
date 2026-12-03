@@ -797,7 +797,6 @@ class AlexaDirectClient(
         nowMs: Long
     ): Pair<JSONObject, JSONObject> {
         val deviceMap = buildDeviceMap(devices)
-        val minMs = nowMs - PAST_GRACE_MS
         val maxMs = nowMs + WINDOW_MS
 
         val activeCandidates = mutableListOf<AlarmCandidate>()
@@ -813,11 +812,13 @@ class AlexaDirectClient(
             val expectedNextMs = computeExpectedNextMs(n, nowMs)
             val isSkipped = expectedNextMs != null && scheduledMs > (expectedNextMs + PAST_GRACE_MS)
             if (isSkipped) {
-                skippedCandidates.add(AlarmCandidate(n, expectedNextMs!!, scheduledMs))
+                if (expectedNextMs!! > nowMs && expectedNextMs <= maxMs) {
+                    skippedCandidates.add(AlarmCandidate(n, expectedNextMs, scheduledMs))
+                }
                 continue
             }
 
-            if (scheduledMs > minMs && scheduledMs <= maxMs) {
+            if (scheduledMs > nowMs && scheduledMs <= maxMs) {
                 activeCandidates.add(AlarmCandidate(n, scheduledMs, scheduledMs))
             }
         }

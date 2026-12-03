@@ -1073,4 +1073,146 @@ describe('www/app.js CapgoInAppBrowser integration', () => {
     assert.equal(summaryUpdates[4].remainingCount, 1);
     assert.equal(summaryUpdates[4].totalCount, 2);
   });
+
+  it('www/app.js prunes expired alarm at +1s, updates widget summary, and syncs at +20s', async () => {
+    const vm = require('vm');
+    const appCode = fs.readFileSync(path.join(__dirname, '..', 'www', 'app.js'), 'utf8');
+
+    const makeEl = () => ({
+      textContent: '',
+      title: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      innerHTML: '',
+      _listeners: {},
+      classList: { add() {}, remove() {} },
+      setAttribute() {},
+      addEventListener(type, fn) { this._listeners[type] = fn; },
+    });
+    const elements = {
+      statusBar: makeEl(),
+      loadingOverlay: makeEl(),
+      metaText: makeEl(),
+      loginCard: makeEl(),
+      timelineList: makeEl(),
+      skippedList: makeEl(),
+      tabActiveBtn: makeEl(),
+      tabSkippedBtn: makeEl(),
+      activeCountText: makeEl(),
+      skippedCountText: makeEl(),
+      panelActive: makeEl(),
+      panelSkipped: makeEl(),
+      restoreAllBtn: makeEl(),
+      refreshBtn: makeEl(),
+      openLoginBtn: makeEl(),
+    };
+
+    let fakeNow = 1_700_000_000_000;
+    let nextTimerId = 1;
+    const timeouts = new Map();
+    const summaryUpdates = [];
+    let alarmsFetchCount = 0;
+
+    const alarm1 = {
+      id: 'a-1', notificationIndex: 'a-1', deviceName: 'Echo', type: 'Alarm', label: 'Morning',
+      recurringText: '毎日', originalDate: '2026-11-20', originalTime: '08:00:00.000',
+      timeText: '08:00', dayBadge: '今日 (金)', dateLabel: '今日 11/20 (金)', dateKey: '2026-11-20',
+      whenMs: fakeNow + 10_000,
+    };
+    const alarm2 = {
+      id: 'a-2', notificationIndex: 'a-2', deviceName: 'Echo', type: 'Alarm', label: 'Work',
+      recurringText: '毎日', originalDate: '2026-11-20', originalTime: '08:30:00.000',
+      timeText: '08:30', dayBadge: '今日 (金)', dateLabel: '今日 11/20 (金)', dateKey: '2026-11-20',
+      whenMs: fakeNow + 40_000,
+    };
+
+    const FakeDate = class extends Date {
+      constructor(...args) {
+        super(...(args.length === 0 ? [fakeNow] : args));
+      }
+      static now() { return fakeNow; }
+    };
+
+    vm.runInNewContext(appCode, {
+      Date: FakeDate,
+      URLSearchParams,
+      window: {
+        location: { search: '?mockUrl=http://127.0.0.1:9999', origin: 'http://localhost' },
+        Capacitor: {
+          isNativePlatform: () => true,
+          Plugins: {
+            NodeJS: {
+              addListener: async () => ({ remove() {} }),
+              whenReady: async () => {},
+              sendMessage: async () => {},
+            },
+            AlarmWidget: {
+              getCachedState: async () => ({ hasCache: false }),
+              updateWidgetSummary: async ({ summaryJson }) => {
+                summaryUpdates.push(JSON.parse(summaryJson));
+              },
+              enqueueMutation: async () => {},
+              completeMutation: async () => {},
+              releaseInFlightMutation: async () => {},
+            },
+          },
+        },
+        open() {},
+      },
+      document: {
+        visibilityState: 'visible',
+        getElementById: (id) => elements[id] || makeEl(),
+        addEventListener() {},
+      },
+      console,
+      setTimeout: (fn, delay) => {
+        const id = nextTimerId++;
+        timeouts.set(id, { fn, delay });
+        return id;
+      },
+      clearTimeout: (id) => { timeouts.delete(id); },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      fetch: (url) => {
+        if (url.endsWith('/api/bridge-ready')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+        }
+        if (url.endsWith('/api/alarms')) {
+          alarmsFetchCount += 1;
+          const activeList = fakeNow >= alarm1.whenMs ? [alarm2] : [alarm1, alarm2];
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ active: activeList, skipped: [], deviceCount: 1, checkedAt: '08:00:00' }),
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(alarmsFetchCount, 1);
+
+    const pruneEntry = Array.from(timeouts.entries()).find(([, v]) => v.delay === 11_000);
+    assert.ok(pruneEntry, 'expected +1s prune timer at 11000ms');
+
+    fakeNow += 11_000;
+    timeouts.delete(pruneEntry[0]);
+    pruneEntry[1].fn();
+
+    assert.equal(elements.timelineList.innerHTML.includes('08:00'), false);
+    assert.equal(elements.timelineList.innerHTML.includes('08:30'), true);
+    assert.equal(summaryUpdates.length, 1);
+    assert.equal(summaryUpdates[0].nextAlarm.id, 'a-2');
+
+    const syncEntry = Array.from(timeouts.entries()).find(([, v]) => v.delay === 19_000);
+    assert.ok(syncEntry, 'expected +20s sync timer at 19000ms');
+
+    fakeNow += 19_000;
+    timeouts.delete(syncEntry[0]);
+    syncEntry[1].fn();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(alarmsFetchCount, 2);
+  });
 });

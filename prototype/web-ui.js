@@ -120,6 +120,7 @@ function readJsonBody(req) {
 }
 
 function sendJson(res, statusCode, data) {
+  if (!res || res.headersSent || res.writableEnded || res.destroyed) return;
   res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(data));
 }
@@ -163,11 +164,13 @@ const PAGE = `<!DOCTYPE html>
   }
   * { box-sizing: border-box; }
   button:focus,
-  [tabindex]:focus {
+  button:focus-visible,
+  [tabindex]:focus,
+  [tabindex]:focus-visible {
     outline: none;
   }
-  button:focus-visible,
-  [tabindex]:focus-visible {
+  body.using-keyboard button:focus-visible,
+  body.using-keyboard [tabindex]:focus-visible {
     outline: 2px solid rgba(56, 189, 248, 0.55);
     outline-offset: 2px;
   }
@@ -659,6 +662,9 @@ const PAGE = `<!DOCTYPE html>
     document.documentElement.getAttribute('data-desktop-host') === '1'
   );
   var AUTO_REFRESH_INTERVAL_MS = 60000;
+  var POST_ALARM_LOCAL_PRUNE_DELAY_MS = 1000;
+  var POST_ALARM_CLOUD_SYNC_DELAY_MS = 20000;
+  var MIN_SYNC_GAP_MS = 5000;
   var state = {
     activeTab: 'active',
     active: [],
@@ -673,6 +679,9 @@ const PAGE = `<!DOCTYPE html>
     loginUrl: null,
     authPollTimer: null,
     autoRefreshTimer: null,
+    nextAlarmPruneTimer: null,
+    postAlarmSyncTimer: null,
+    lastAlarmsLoadedAtMs: 0,
     mutationQueue: Promise.resolve()
   };
 
@@ -684,16 +693,20 @@ const PAGE = `<!DOCTYPE html>
       released = true;
       state.pendingCount = Math.max(0, state.pendingCount - 1);
     }
+    var taskPromise = Promise.resolve().then(function () {
+      return taskFn(releasePending);
+    });
     state.mutationQueue = state.mutationQueue
       .catch(function () {})
-      .then(async function () {
-        try {
-          await taskFn(releasePending);
-        } finally {
-          releasePending();
-        }
+      .then(function () {
+        return taskPromise;
+      })
+      .finally(function () {
+        releasePending();
       });
-    return state.mutationQueue;
+    return taskPromise.finally(function () {
+      releasePending();
+    });
   }
 
   function escapeHtml(str) {
@@ -965,6 +978,79 @@ const PAGE = `<!DOCTYPE html>
     }
   }
 
+  function clearNextAlarmPruneTimer() {
+    if (state.nextAlarmPruneTimer && typeof clearTimeout === 'function') {
+      clearTimeout(state.nextAlarmPruneTimer);
+    }
+    state.nextAlarmPruneTimer = null;
+  }
+
+  function clearPostAlarmSyncTimer() {
+    if (state.postAlarmSyncTimer && typeof clearTimeout === 'function') {
+      clearTimeout(state.postAlarmSyncTimer);
+    }
+    state.postAlarmSyncTimer = null;
+  }
+
+  function pruneExpiredActiveAlarms(nowMs) {
+    var currentMs = typeof nowMs === 'number' ? nowMs : Date.now();
+    if (!Array.isArray(state.active)) return false;
+    var nextActive = state.active.filter(function (item) {
+      return Number(item && item.whenMs) > currentMs;
+    });
+    if (nextActive.length === state.active.length) return false;
+    state.active = nextActive;
+    return true;
+  }
+
+  function schedulePostAlarmCloudSync(baseAlarmWhenMs) {
+    clearPostAlarmSyncTimer();
+    if (document.visibilityState === 'hidden') return;
+    if (typeof setTimeout !== 'function') return;
+    var delayMs = Math.max(1000, (baseAlarmWhenMs + POST_ALARM_CLOUD_SYNC_DELAY_MS) - Date.now());
+    state.postAlarmSyncTimer = setTimeout(function () {
+      state.postAlarmSyncTimer = null;
+      if (document.visibilityState === 'hidden' || isBusyForAutoRefresh()) return;
+      if (Date.now() - state.lastAlarmsLoadedAtMs < MIN_SYNC_GAP_MS) {
+        startAutoRefresh();
+        return;
+      }
+      startAutoRefresh();
+      loadAlarms({ silent: true });
+    }, delayMs);
+  }
+
+  function scheduleNextAlarmTransition() {
+    clearNextAlarmPruneTimer();
+    if (document.visibilityState === 'hidden') return;
+    if (typeof setTimeout !== 'function') return;
+    if (!Array.isArray(state.active) || state.active.length === 0) return;
+
+    var nearestWhenMs = null;
+    for (var i = 0; i < state.active.length; i += 1) {
+      var item = state.active[i];
+      var whenMs = Number(item && item.whenMs);
+      if (!Number.isFinite(whenMs)) continue;
+      if (nearestWhenMs === null || whenMs < nearestWhenMs) {
+        nearestWhenMs = whenMs;
+      }
+    }
+    if (nearestWhenMs === null) return;
+
+    var targetMs = nearestWhenMs + POST_ALARM_LOCAL_PRUNE_DELAY_MS;
+    var delayMs = Math.max(50, targetMs - Date.now());
+    state.nextAlarmPruneTimer = setTimeout(function () {
+      state.nextAlarmPruneTimer = null;
+      var removed = pruneExpiredActiveAlarms(Date.now());
+      if (removed) {
+        render();
+      }
+      startAutoRefresh();
+      schedulePostAlarmCloudSync(nearestWhenMs);
+      scheduleNextAlarmTransition();
+    }, delayMs);
+  }
+
   function startAutoRefresh() {
     stopAutoRefresh();
     if (document.visibilityState === 'hidden') return;
@@ -981,6 +1067,9 @@ const PAGE = `<!DOCTYPE html>
     if (manual && Object.keys(state.pendingSkips).length === 0) {
       state.todayGroupMeta = null;
     }
+    if (manual) {
+      startAutoRefresh();
+    }
     state.loading = true;
     render();
     if (!silent) {
@@ -992,7 +1081,12 @@ const PAGE = `<!DOCTYPE html>
       stopAuthPolling();
       state.needsLogin = false;
       state.loginUrl = null;
+      state.lastAlarmsLoadedAtMs = Date.now();
       applyPayload(data);
+      if (manual) {
+        startAutoRefresh();
+      }
+      scheduleNextAlarmTransition();
       setStatus('最新の一覧を表示しています', false);
     } catch (e) {
       if (e && e.needsLogin === true) {
@@ -1011,7 +1105,9 @@ const PAGE = `<!DOCTYPE html>
     if (state.pendingCount !== 0) return;
     try {
       var latest = await requestJson('/api/alarms');
+      state.lastAlarmsLoadedAtMs = Date.now();
       applyPayload(latest);
+      scheduleNextAlarmTransition();
     } catch {}
   }
 
@@ -1038,6 +1134,7 @@ const PAGE = `<!DOCTYPE html>
       state.skipped.filter(function (s) { return s.id !== target.id; }).concat([optimisticSkipped])
     );
     render();
+    scheduleNextAlarmTransition();
     setStatus(target.timeText + ' (' + target.deviceName + ') をスキップ中...', false);
 
     enqueueMutation(async function (releasePending) {
@@ -1054,8 +1151,10 @@ const PAGE = `<!DOCTYPE html>
         });
         delete state.pendingSkips[target.id];
         releasePending();
+        state.lastAlarmsLoadedAtMs = Date.now();
         applyPayload(data);
         render();
+        scheduleNextAlarmTransition();
         if (state.pendingCount === 0 && !state.hadMutationError) {
           setStatus(target.timeText + ' の次回分をスキップしました', false);
         }
@@ -1096,6 +1195,7 @@ const PAGE = `<!DOCTYPE html>
       state.active.filter(function (a) { return !removeIds[a.id]; }).concat(addedActives)
     );
     render();
+    scheduleNextAlarmTransition();
 
     if (targets.length === 1) {
       setStatus(targets[0].timeText + ' (' + targets[0].deviceName + ') を元に戻しています...', false);
@@ -1120,8 +1220,10 @@ const PAGE = `<!DOCTYPE html>
           });
           delete state.pendingRestores[target.id];
           releasePending();
+          state.lastAlarmsLoadedAtMs = Date.now();
           applyPayload(data);
           render();
+          scheduleNextAlarmTransition();
           if (state.pendingCount === 0 && !state.hadMutationError) {
             setStatus(doneMessage, false);
           }
@@ -1193,13 +1295,72 @@ const PAGE = `<!DOCTYPE html>
     if (!btn) return;
     handleRestore(Number(btn.getAttribute('data-idx')));
   });
-  document.addEventListener('click', function (event) {
-    if (event.detail <= 0) return;
-    var target = event.target && event.target.closest ? event.target.closest('button') : null;
-    if (target && typeof target.blur === 'function') {
-      target.blur();
+  var KEYBOARD_FOCUS_CLASS = 'using-keyboard';
+  var KEYBOARD_NAV_KEYS = {
+    Tab: true,
+    ArrowUp: true,
+    ArrowDown: true,
+    ArrowLeft: true,
+    ArrowRight: true
+  };
+
+  function setKeyboardFocusMode(enabled) {
+    if (!document.body || !document.body.classList) return;
+    if (enabled) {
+      document.body.classList.add(KEYBOARD_FOCUS_CLASS);
+      return;
     }
-  });
+    document.body.classList.remove(KEYBOARD_FOCUS_CLASS);
+  }
+
+  function isKeyboardFocusMode() {
+    if (!document.body || !document.body.classList) return false;
+    return typeof document.body.classList.contains === 'function'
+      ? document.body.classList.contains(KEYBOARD_FOCUS_CLASS)
+      : false;
+  }
+
+  function clearAutoFocusIfNotKeyboard() {
+    if (isKeyboardFocusMode()) return;
+    var active = document.activeElement;
+    if (!active || active === document.body) return;
+    var tag = active.tagName ? String(active.tagName).toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (typeof active.blur === 'function') {
+      active.blur();
+    }
+  }
+
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', function (event) {
+      if (event && event.key && KEYBOARD_NAV_KEYS[event.key]) {
+        setKeyboardFocusMode(true);
+      }
+    });
+    document.addEventListener('pointerdown', function () {
+      setKeyboardFocusMode(false);
+    });
+    document.addEventListener('mousedown', function () {
+      setKeyboardFocusMode(false);
+    });
+    document.addEventListener('click', function (event) {
+      if (event.detail <= 0) return;
+      setKeyboardFocusMode(false);
+      var target = event.target && event.target.closest ? event.target.closest('button') : null;
+      if (target && typeof target.blur === 'function') {
+        target.blur();
+      }
+    });
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', function () {
+      clearAutoFocusIfNotKeyboard();
+      if (typeof setTimeout === 'function') {
+        setTimeout(clearAutoFocusIfNotKeyboard, 0);
+      }
+    });
+  }
 
   function sendHeartbeat() {
     fetch('/api/heartbeat').catch(function () {});
@@ -1212,10 +1373,16 @@ const PAGE = `<!DOCTYPE html>
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'hidden') {
       stopAutoRefresh();
+      clearNextAlarmPruneTimer();
+      clearPostAlarmSyncTimer();
       return;
     }
     if (document.visibilityState === 'visible') {
+      if (pruneExpiredActiveAlarms(Date.now())) {
+        render();
+      }
       startAutoRefresh();
+      scheduleNextAlarmTransition();
       if (!isBusyForAutoRefresh()) {
         loadAlarms({ silent: true });
       }
@@ -1227,6 +1394,8 @@ const PAGE = `<!DOCTYPE html>
     if (shutdownBeaconSent) return;
     shutdownBeaconSent = true;
     stopAutoRefresh();
+    clearNextAlarmPruneTimer();
+    clearPostAlarmSyncTimer();
     if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
       navigator.sendBeacon('/api/shutdown');
     }
@@ -1242,6 +1411,10 @@ const PAGE = `<!DOCTYPE html>
     window.addEventListener('beforeunload', sendShutdownBeacon);
   }
 
+  clearAutoFocusIfNotKeyboard();
+  if (typeof setTimeout === 'function') {
+    setTimeout(clearAutoFocusIfNotKeyboard, 0);
+  }
   loadAlarms({ silent: false });
   startAutoRefresh();
 })();
@@ -1278,12 +1451,12 @@ async function runApiRoute(res, handler) {
   windowManager.touchActivity();
   try {
     const data = await handler();
-    if (!res.headersSent) {
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
       sendJson(res, 200, data);
     }
   } catch (err) {
     console.error('[API Error]', err && err.stack ? err.stack : err);
-    if (!res.headersSent) {
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
       if (isAuthError(err)) {
         try {
           await authManager.startProxyLogin({ notify: APP_MODE || DESKTOP_HOST_MODE });

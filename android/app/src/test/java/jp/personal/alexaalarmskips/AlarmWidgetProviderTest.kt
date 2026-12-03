@@ -157,4 +157,76 @@ class AlarmWidgetProviderTest {
         assertEquals("要ログイン", authExpired.timeText)
         assertEquals("タップして開く", authExpired.subText)
     }
+
+    @Test
+    fun resolveEffectiveDisplayAlarm_promotesNextFutureAlarmFromCacheWhenSummaryExpired() {
+        val nowMs = 1_000_000L
+        val summary = org.json.JSONObject().apply {
+            put("hasAlarm", true)
+            put("remainingCount", 1)
+            put("nextAlarm", org.json.JSONObject().apply {
+                put("timeText", "07:00")
+                put("dayBadge", "今日 (木)")
+                put("label", "起床")
+                put("whenMs", nowMs) // ちょうど現在時刻＝期限切れ（猶予0秒）
+            })
+        }
+        val payload = org.json.JSONObject().apply {
+            put("active", org.json.JSONArray().apply {
+                put(org.json.JSONObject().apply {
+                    put("timeText", "07:00")
+                    put("dayBadge", "今日 (木)")
+                    put("label", "起床")
+                    put("whenMs", nowMs)
+                })
+                put(org.json.JSONObject().apply {
+                    put("timeText", "07:15")
+                    put("dayBadge", "今日 (木)")
+                    put("label", "二度寝防止")
+                    put("whenMs", nowMs + 15L * 60L * 1000L)
+                })
+                put(org.json.JSONObject().apply {
+                    put("timeText", "08:00")
+                    put("dayBadge", "今日 (木)")
+                    put("label", "")
+                    put("whenMs", nowMs + 60L * 60L * 1000L)
+                })
+            })
+        }
+
+        val resolved = AlarmWidgetProvider.resolveEffectiveDisplayAlarm(summary, payload, nowMs)
+        assertEquals("07:15", resolved?.timeText)
+        assertEquals("今日 (木)", resolved?.dayBadge)
+        assertEquals("二度寝防止", resolved?.label)
+        assertEquals(1, resolved?.remainingCount)
+        assertEquals(nowMs + 15L * 60L * 1000L, resolved?.whenMs)
+    }
+
+    @Test
+    fun resolveEffectiveDisplayAlarm_returnsNullWhenAllCachedAlarmsExpired() {
+        val nowMs = 1_000_000L
+        val summary = org.json.JSONObject().apply {
+            put("hasAlarm", true)
+            put("remainingCount", 0)
+            put("nextAlarm", org.json.JSONObject().apply {
+                put("timeText", "07:00")
+                put("dayBadge", "今日 (木)")
+                put("label", "")
+                put("whenMs", nowMs - 5_000L)
+            })
+        }
+        val payload = org.json.JSONObject().apply {
+            put("active", org.json.JSONArray().apply {
+                put(org.json.JSONObject().apply {
+                    put("timeText", "07:00")
+                    put("dayBadge", "今日 (木)")
+                    put("label", "")
+                    put("whenMs", nowMs - 5_000L)
+                })
+            })
+        }
+
+        val resolved = AlarmWidgetProvider.resolveEffectiveDisplayAlarm(summary, payload, nowMs)
+        assertEquals(null, resolved)
+    }
 }

@@ -37,6 +37,19 @@ class AlarmWidgetPlugin : Plugin() {
 
         AlarmWidgetProvider.updateAllWidgets(context)
 
+        try {
+            val summaryObj = JSONObject(summaryJson)
+            val hasAlarm = summaryObj.optBoolean("hasAlarm", false)
+            val nextWhenMs = summaryObj.optJSONObject("nextAlarm")?.optLong("whenMs", 0L) ?: 0L
+            if (hasAlarm && nextWhenMs > System.currentTimeMillis()) {
+                AlarmRefreshScheduler.schedulePostAlarmDisplay(context, nextWhenMs)
+            } else {
+                AlarmRefreshScheduler.cancelPostAlarmDisplay(context)
+            }
+        } catch (_: Exception) {
+            // Keep existing schedule if summaryJson cannot be parsed
+        }
+
         val result = JSObject()
         result.put("ok", true)
         call.resolve(result)
